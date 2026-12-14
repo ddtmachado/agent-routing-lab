@@ -1,0 +1,373 @@
+package orchestrator
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/a2aproject/a2a-go/v2/a2a"
+	a2agrpc "github.com/a2aproject/a2a-go/v2/a2agrpc/v1"
+	"github.com/ddtmachado/agent-routing-lab/internal/config"
+	"github.com/ddtmachado/agent-routing-lab/internal/delegation"
+	"github.com/ddtmachado/agent-routing-lab/internal/demo"
+	"github.com/ddtmachado/agent-routing-lab/internal/fault"
+	"github.com/ddtmachado/agent-routing-lab/internal/routing"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+)
+
+type fixture struct {
+	c                    config.Config
+	registry             *delegation.Registry
+	jsonCalls, grpcCalls atomic.Int32
+	ambiguous            atomic.Bool
+	block                atomic.Bool
+	cancelObserved       chan struct{}
+}
+
+func setup(t *testing.T) *fixture {
+	t.Helper()
+	c, err := config.Load(filepath.Join("..", "..", "configs", "offline.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := &fixture{c: c, cancelObserved: make(chan struct{})}
+	for i := range f.c.Agents {
+		ac := &f.c.Agents[i]
+		h, err := demo.Handler(ac.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		hs := httptest.NewUnstartedServer(nil)
+		jsonURL := "http://" + hs.Listener.Addr().String() + "/invoke"
+		grpcURL := ""
+		if ac.ID == "go" {
+			l, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			grpcURL = "grpc://" + l.Addr().String()
+			gs := grpc.NewServer(grpc.UnaryInterceptor(func(ctx context.Context, req any, info *grpc.UnaryServerInfo, next grpc.UnaryHandler) (any, error) {
+				if strings.HasSuffix(info.FullMethod, "/SendMessage") {
+					f.grpcCalls.Add(1)
+					if f.block.Load() {
+						<-ctx.Done()
+						close(f.cancelObserved)
+						return nil, status.FromContextError(ctx.Err()).Err()
+					}
+					out, err := next(ctx, req)
+					if f.ambiguous.Load() {
+						return nil, status.Error(codes.Unavailable, "reply lost after dispatch")
+					}
+					return out, err
+				}
+				return next(ctx, req)
+			}))
+			a2agrpc.NewHandler(h).RegisterWith(gs)
+			go gs.Serve(l)
+			t.Cleanup(gs.Stop)
+		}
+		mux := demo.Mux(h, demo.Card(ac.ID, jsonURL, grpcURL))
+		role := ac.ID
+		hs.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if role == "go" && r.Method == "POST" {
+				f.jsonCalls.Add(1)
+			}
+			mux.ServeHTTP(w, r)
+		})
+		hs.Start()
+		t.Cleanup(hs.Close)
+		ac.Card = hs.URL + "/.well-known/agent-card.json"
+		ac.Destinations = []string{jsonURL}
+		if grpcURL != "" {
+			ac.Destinations = append(ac.Destinations, grpcURL)
+		}
+		ac.Timeout = 3 * time.Second
+	}
+	f.registry, err = delegation.New(context.Background(), f.c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := f.registry.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	return f
+}
+
+func TestGRPCDeadlinePropagatesWithoutReplay(t *testing.T) {
+	f := setup(t)
+	remote := f.registry.Agents["go"]
+	if _, err := remote.Invoke(context.Background(), "warm connection"); err != nil {
+		t.Fatal(err)
+	}
+	f.block.Store(true)
+	remote.Config.Timeout = 30 * time.Millisecond
+	_, err := remote.Invoke(context.Background(), "canceled request")
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("error=%v", err)
+	}
+	select {
+	case <-f.cancelObserved:
+	case <-time.After(time.Second):
+		t.Fatal("server did not observe cancellation")
+	}
+	if f.grpcCalls.Load() != 2 || f.jsonCalls.Load() != 0 {
+		t.Fatal("unexpected duplicate dispatch")
+	}
+}
+
+func request(t *testing.T, h http.Handler, body string) (*httptest.ResponseRecorder, Response) {
+	t.Helper()
+	r := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body))
+	r.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	var out Response
+	if w.Code == 200 {
+		if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return w, out
+}
+
+func TestEndToEndThreeRolesAndOneDispatch(t *testing.T) {
+	f := setup(t)
+	p := routing.NewPolicy(f.c)
+	s := New(f.c, routing.Mock{Criteria: p.Criteria}, f.registry)
+	for _, tt := range []struct{ text, id, transport, reason string }{
+		{"Go error handling", "go", "GRPC", ""},
+		{"Explain architecture", "architecture", "JSONRPC", ""},
+		{"Tell me a recipe", "general", "JSONRPC", "out_of_scope"},
+		{"ambiguous Go request", "general", "JSONRPC", "low_confidence"},
+	} {
+		t.Run(tt.id+tt.reason, func(t *testing.T) {
+			b, _ := json.Marshal(map[string]string{"message": tt.text})
+			w, out := request(t, s.Handler(), string(b))
+			if w.Code != 200 || out.AgentID != tt.id || out.Transport != tt.transport || out.Routing.FallbackReason != tt.reason || !strings.Contains(out.Answer, "Curated") || out.RequestID == "" || out.Routing.Backend != "mock" {
+				t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
+			}
+		})
+	}
+	if f.grpcCalls.Load() != 1 || f.jsonCalls.Load() != 0 {
+		t.Fatalf("dual binding calls: grpc=%d json=%d", f.grpcCalls.Load(), f.jsonCalls.Load())
+	}
+}
+
+func TestAmbiguousGRPCFailureNeverReplayed(t *testing.T) {
+	f := setup(t)
+	f.ambiguous.Store(true)
+	p := routing.NewPolicy(f.c)
+	s := New(f.c, routing.Mock{Criteria: p.Criteria}, f.registry)
+	w, _ := request(t, s.Handler(), `{"message":"Go errors"}`)
+	if w.Code != 502 || !strings.Contains(w.Body.String(), "agent_execution") {
+		t.Fatalf("%d %s", w.Code, w.Body.String())
+	}
+	if f.grpcCalls.Load() != 1 || f.jsonCalls.Load() != 0 {
+		t.Fatalf("ambiguous failure replayed: grpc=%d json=%d", f.grpcCalls.Load(), f.jsonCalls.Load())
+	}
+}
+
+type classifierFunc func(context.Context, string) (routing.Decision, error)
+
+func (fn classifierFunc) Classify(ctx context.Context, s string) (routing.Decision, error) {
+	return fn(ctx, s)
+}
+
+type countingClient struct {
+	calls atomic.Int32
+	fail  bool
+}
+
+func (c *countingClient) SendMessage(context.Context, *a2a.SendMessageRequest) (a2a.SendMessageResult, error) {
+	c.calls.Add(1)
+	if c.fail {
+		return nil, errors.New("upstream failure")
+	}
+	return a2a.NewMessage(a2a.MessageRoleAgent, a2a.NewTextPart("fallback")), nil
+}
+func (c *countingClient) GetTask(context.Context, *a2a.GetTaskRequest) (*a2a.Task, error) {
+	return nil, errors.New("unexpected poll")
+}
+func (c *countingClient) CancelTask(context.Context, *a2a.CancelTaskRequest) (*a2a.Task, error) {
+	return nil, errors.New("unexpected cancel")
+}
+
+func TestPolicyNeverDispatchesOnClassifierErrorsAndFallbackNeverRecurses(t *testing.T) {
+	c, err := config.Load(filepath.Join("..", "..", "configs", "offline.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := routing.NewPolicy(c)
+	d, err := (routing.Mock{Criteria: p.Criteria}).Classify(context.Background(), "unrelated")
+	if err != nil {
+		t.Fatal(err)
+	}
+	low, err := (routing.Mock{Criteria: p.Criteria}).Classify(context.Background(), "ambiguous")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tt := range []struct {
+		name          string
+		decision      routing.Decision
+		err           error
+		fail          bool
+		calls, status int
+	}{
+		{"out of scope", d, nil, false, 1, 200},
+		{"low confidence", low, nil, false, 1, 200},
+		{"fallback failure", d, nil, true, 1, 502},
+		{"malformed", routing.Decision{Label: "invented"}, nil, false, 0, 502},
+		{"infrastructure", routing.Decision{}, fault.New("classifier_unavailable", errors.New("secret body")), false, 0, 502},
+		{"deadline", routing.Decision{}, context.DeadlineExceeded, false, 0, 504},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			client := &countingClient{fail: tt.fail}
+			reg := &delegation.Registry{Agents: map[string]*delegation.Remote{"general": {Client: client, Config: c.Agents[2], Transport: "JSONRPC"}}}
+			s := New(c, classifierFunc(func(context.Context, string) (routing.Decision, error) { return tt.decision, tt.err }), reg)
+			w, _ := request(t, s.Handler(), `{"message":"test"}`)
+			if w.Code != tt.status || int(client.calls.Load()) != tt.calls || strings.Contains(w.Body.String(), "secret") {
+				t.Fatalf("status=%d calls=%d body=%s", w.Code, client.calls.Load(), w.Body.String())
+			}
+		})
+	}
+}
+
+func TestRESTInputBounds(t *testing.T) {
+	c, err := config.Load(filepath.Join("..", "..", "configs", "offline.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := New(c, classifierFunc(func(context.Context, string) (routing.Decision, error) {
+		t.Fatal("invalid input reached inference")
+		return routing.Decision{}, nil
+	}), nil)
+	for _, body := range []string{`{}`, `{"message":""}`, `{"message":" "}`, `{"message":4}`, `{"message":"x","url":"http://evil"}`, `{"message":"x"} {}`, `{`, string([]byte{0xff})} {
+		w, _ := request(t, s.Handler(), body)
+		if w.Code != 400 {
+			t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
+		}
+	}
+	w, _ := request(t, s.Handler(), `{"message":"`+strings.Repeat("x", int(c.Server.MaxBody))+`"}`)
+	if w.Code != 413 {
+		t.Fatalf("status=%d", w.Code)
+	}
+}
+
+func TestRESTMediaAndConcurrencyBounds(t *testing.T) {
+	c, err := config.Load(filepath.Join("..", "..", "configs", "offline.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Server.MaxInFlight = 1
+	s := New(c, classifierFunc(func(context.Context, string) (routing.Decision, error) {
+		t.Fatal("invalid request reached inference")
+		return routing.Decision{}, nil
+	}), nil)
+	r := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(`{"message":"x"}`))
+	w := httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, r)
+	if w.Code != 415 {
+		t.Fatalf("status=%d", w.Code)
+	}
+	s.slots <- struct{}{}
+	w, _ = request(t, s.Handler(), `{"message":"x"}`)
+	<-s.slots
+	if w.Code != 503 || !strings.Contains(w.Body.String(), "overloaded") {
+		t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
+	}
+}
+
+func TestMaximumRESTBodyLeavesRoomForA2AEncoding(t *testing.T) {
+	f := setup(t)
+	f.c.Server.MaxBody = 65536
+	p := routing.NewPolicy(f.c)
+	s := New(f.c, routing.Mock{Criteria: p.Criteria}, f.registry)
+	for _, prefix := range []string{"Go errors ", "Explain architecture "} {
+		body := `{"message":"` + prefix + strings.Repeat("<", 65536-len(prefix)-14) + `"}`
+		if len(body) != 65536 {
+			t.Fatalf("fixture bytes=%d", len(body))
+		}
+		w, _ := request(t, s.Handler(), body)
+		if w.Code != 200 {
+			t.Fatalf("maximum body rejected: %d %s", w.Code, w.Body.String())
+		}
+	}
+}
+
+func BenchmarkBothTransports(b *testing.B) {
+	h, err := demo.Handler("go")
+	if err != nil {
+		b.Fatal(err)
+	}
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		b.Fatal(err)
+	}
+	gs := grpc.NewServer()
+	a2agrpc.NewHandler(h).RegisterWith(gs)
+	go gs.Serve(l)
+	defer gs.Stop()
+	hs := httptest.NewUnstartedServer(nil)
+	jsonURL := "http://" + hs.Listener.Addr().String() + "/invoke"
+	grpcURL := "grpc://" + l.Addr().String()
+	hs.Config.Handler = demo.Mux(h, demo.Card("go", jsonURL, grpcURL))
+	hs.Start()
+	defer hs.Close()
+	for _, binding := range []string{"GRPC", "JSONRPC"} {
+		b.Run(binding, func(b *testing.B) {
+			cardServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				card := demo.Card("go", jsonURL, grpcURL)
+				if binding == "JSONRPC" {
+					card.SupportedInterfaces = card.SupportedInterfaces[:1]
+				}
+				json.NewEncoder(w).Encode(card)
+			}))
+			defer cardServer.Close()
+			ac := config.Agent{ID: "go", Card: cardServer.URL, Destinations: []string{jsonURL, grpcURL}, Timeout: time.Second, PollInterval: time.Millisecond, MaxPolls: 100}
+			reg, err := delegation.New(context.Background(), config.Config{Development: true, Agents: []config.Agent{ac}})
+			if err != nil {
+				b.Fatal(err)
+			}
+			defer reg.Close()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				if _, err := reg.Agents["go"].Invoke(context.Background(), "identical Go work"); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+func TestRESTOverSocket(t *testing.T) {
+	f := setup(t)
+	p := routing.NewPolicy(f.c)
+	hs := httptest.NewServer(New(f.c, routing.Mock{Criteria: p.Criteria}, f.registry).Handler())
+	defer hs.Close()
+	res, err := http.Post(hs.URL+"/v1/messages", "application/json", bytes.NewBufferString(`{"message":"What is A2A?"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	body, err := io.ReadAll(res.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.StatusCode != 200 || !bytes.Contains(body, []byte(`"agent_id":"architecture"`)) {
+		t.Fatalf("%d %s", res.StatusCode, body)
+	}
+}

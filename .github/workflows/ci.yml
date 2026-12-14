@@ -1,0 +1,33 @@
+name: Go verification
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  verify:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Formatting
+        shell: pwsh
+        run: |
+          $files = gofmt -l cmd internal
+          if ($files) { throw "Unformatted files: $files" }
+      - run: go vet ./...
+      - run: go test ./... -count=1
+      - run: go build ./cmd/...
+      - name: Race detector
+        if: runner.os == 'Linux'
+        run: go test -race ./... -count=1
+      - name: Native four-process smoke
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: .\scripts\demo.ps1 -Smoke

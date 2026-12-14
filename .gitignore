@@ -1,0 +1,8 @@
+/bin/
+/logs/
+*.test
+*.exe
+coverage.out
+.env
+*.key
+*.pem

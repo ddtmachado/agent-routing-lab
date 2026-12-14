@@ -1,0 +1,37 @@
+# Opt-in paid inference only. Set LAB_ROUTING_ENDPOINT and LAB_ROUTING_DEPLOYMENT.
+development: true
+server:
+  listen: "127.0.0.1:8080"
+  timeout: 15s
+  max_body: 16384
+  max_in_flight: 32
+routing:
+  backend: azure
+  endpoint: ""
+  deployment: ""
+  prompt_file: ../prompts/router.txt
+  fallback: general
+  threshold: 0.65
+  timeout: 5s
+agents:
+  - id: go
+    description: Go language programming, errors, concurrency and tests
+    card: http://127.0.0.1:8081/.well-known/agent-card.json
+    destinations: ["grpc://127.0.0.1:9081", "http://127.0.0.1:8081/invoke"]
+    timeout: 8s
+    poll_interval: 50ms
+    max_polls: 80
+  - id: architecture
+    description: Explain software architecture, orchestration, REST, gRPC and A2A protocols
+    card: http://127.0.0.1:8082/.well-known/agent-card.json
+    destinations: ["http://127.0.0.1:8082/invoke"]
+    timeout: 8s
+    poll_interval: 50ms
+    max_polls: 80
+  - id: general
+    description: General-purpose educational fallback describing the lab and its limits
+    card: http://127.0.0.1:8083/.well-known/agent-card.json
+    destinations: ["http://127.0.0.1:8083/invoke"]
+    timeout: 8s
+    poll_interval: 50ms
+    max_polls: 80

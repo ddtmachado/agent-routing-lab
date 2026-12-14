@@ -1,0 +1,82 @@
+package demo
+
+import (
+	"context"
+	"iter"
+	"net"
+	"net/http/httptest"
+	"testing"
+	"time"
+
+	"github.com/a2aproject/a2a-go/v2/a2a"
+	"github.com/a2aproject/a2a-go/v2/a2aclient"
+	a2agrpc "github.com/a2aproject/a2a-go/v2/a2agrpc/v1"
+	"google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/runner"
+	"google.golang.org/adk/v2/session"
+	"google.golang.org/genai"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
+)
+
+func TestReleasedBaselineBothBindings(t *testing.T) {
+	h, err := Handler("go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hs := httptest.NewServer(Mux(h, Card("go", "unused", "")))
+	defer hs.Close()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	gs := grpc.NewServer()
+	a2agrpc.NewHandler(h).RegisterWith(gs)
+	go gs.Serve(l)
+	defer gs.Stop()
+	for _, binding := range []a2a.TransportProtocol{a2a.TransportProtocolGRPC, a2a.TransportProtocolJSONRPC} {
+		t.Run(string(binding), func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			card := Card("go", hs.URL+"/invoke", l.Addr().String())
+			c, err := a2aclient.NewFromCard(ctx, card, a2aclient.WithDefaultsDisabled(),
+				a2aclient.WithJSONRPCTransport(hs.Client()),
+				a2agrpc.WithGRPCTransport(grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithDisableRetry()),
+				a2aclient.WithConfig(a2aclient.Config{PreferredTransports: []a2a.TransportProtocol{binding}}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c.Destroy()
+			calls := 0
+			a, err := agent.New(agent.Config{Name: "explicit_router", Run: func(ic agent.InvocationContext) iter.Seq2[*session.Event, error] {
+				return func(yield func(*session.Event, error) bool) {
+					calls++
+					res, err := c.SendMessage(ic, &a2a.SendMessageRequest{Message: a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("Go errors"))})
+					if err != nil {
+						yield(nil, err)
+						return
+					}
+					task, ok := res.(*a2a.Task)
+					if !ok || task.Status.State != a2a.TaskStateCompleted || len(task.Artifacts) == 0 {
+						t.Errorf("unexpected result: %+v", res)
+					}
+				}
+			}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			r, err := runner.New(runner.Config{AppName: "spike", Agent: a, SessionService: session.InMemoryService(), AutoCreateSession: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, err := range r.Run(ctx, "test", "test", genai.NewContentFromText("Go errors", genai.RoleUser), agent.RunConfig{}) {
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			if calls != 1 {
+				t.Fatalf("dispatches = %d", calls)
+			}
+		})
+	}
+}
