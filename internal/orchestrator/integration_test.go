@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -362,6 +363,7 @@ func TestRESTOverSocket(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+
 	defer res.Body.Close()
 	body, err := io.ReadAll(res.Body)
 	if err != nil {
@@ -369,5 +371,45 @@ func TestRESTOverSocket(t *testing.T) {
 	}
 	if res.StatusCode != 200 || !bytes.Contains(body, []byte(`"agent_id":"architecture"`)) {
 		t.Fatalf("%d %s", res.StatusCode, body)
+	}
+}
+
+func TestConcurrentRequestsReuseClients(t *testing.T) {
+	f := setup(t)
+	p := routing.NewPolicy(f.c)
+	hs := httptest.NewServer(New(f.c, routing.Mock{Criteria: p.Criteria}, f.registry).Handler())
+	defer hs.Close()
+	errs := make(chan error, 12)
+	var wg sync.WaitGroup
+	for i := range 12 {
+		text, want, binding := "Go errors", "go", "GRPC"
+		if i%2 != 0 {
+			text, want, binding = "Explain architecture", "architecture", "JSONRPC"
+		}
+		wg.Go(func() {
+			body, _ := json.Marshal(map[string]string{"message": text})
+			res, err := hs.Client().Post(hs.URL+"/v1/messages", "application/json", bytes.NewReader(body))
+			if err != nil {
+				errs <- err
+				return
+			}
+			defer res.Body.Close()
+			var out Response
+			if err := json.NewDecoder(res.Body).Decode(&out); err != nil {
+				errs <- err
+				return
+			}
+			if res.StatusCode != 200 || out.AgentID != want || out.Transport != binding || out.Answer == "" {
+				errs <- errors.New("concurrent request did not reach its selected agent/binding")
+			}
+		})
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Error(err)
+	}
+	if f.grpcCalls.Load() != 6 || f.jsonCalls.Load() != 0 {
+		t.Fatalf("dispatches: grpc=%d json=%d", f.grpcCalls.Load(), f.jsonCalls.Load())
 	}
 }
