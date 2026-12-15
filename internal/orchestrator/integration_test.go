@@ -23,6 +23,8 @@ import (
 	"github.com/ddtmachado/agent-routing-lab/internal/demo"
 	"github.com/ddtmachado/agent-routing-lab/internal/fault"
 	"github.com/ddtmachado/agent-routing-lab/internal/routing"
+	"github.com/rs/zerolog"
+	"github.com/rs/zerolog/log"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -76,7 +78,11 @@ func setup(t *testing.T) *fixture {
 				return next(ctx, req)
 			}))
 			a2agrpc.NewHandler(h).RegisterWith(gs)
-			go gs.Serve(l)
+			go func() {
+				if err := gs.Serve(l); err != nil {
+					t.Error(err)
+				}
+			}()
 			t.Cleanup(gs.Stop)
 		}
 		mux := demo.Mux(h, demo.Card(ac.ID, jsonURL, grpcURL))
@@ -165,6 +171,78 @@ func TestEndToEndThreeRolesAndOneDispatch(t *testing.T) {
 	}
 	if f.grpcCalls.Load() != 1 || f.jsonCalls.Load() != 0 {
 		t.Fatalf("dual binding calls: grpc=%d json=%d", f.grpcCalls.Load(), f.jsonCalls.Load())
+	}
+}
+
+func TestRequestLogsKeepCorrelationAndExcludeSensitiveData(t *testing.T) {
+	f := setup(t)
+	p := routing.NewPolicy(f.c)
+	for _, tt := range []struct {
+		name       string
+		classifier routing.Classifier
+		status     int
+		code       string
+	}{
+		{"success", routing.Mock{Criteria: p.Criteria}, http.StatusOK, ""},
+		{"failure", classifierFunc(func(context.Context, string) (routing.Decision, error) {
+			return routing.Decision{}, fault.New("classifier_contract", errors.New("DO_NOT_LOG upstream body"))
+		}), http.StatusBadGateway, "classifier_contract"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var output bytes.Buffer
+			previous := log.Logger
+			log.Logger = zerolog.New(zerolog.SyncWriter(&output)).With().Timestamp().Logger()
+			t.Cleanup(func() { log.Logger = previous })
+			s := New(f.c, tt.classifier, f.registry)
+			w, _ := request(t, s.Handler(), `{"message":"Go DO_NOT_LOG user body"}`)
+			if w.Code != tt.status {
+				t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
+			}
+			if strings.Contains(output.String(), "DO_NOT_LOG") {
+				t.Fatal("sensitive content appeared in logs")
+			}
+			events := make(map[string]bool)
+			decoder := json.NewDecoder(&output)
+			for decoder.More() {
+				var event struct {
+					Level      string `json:"level"`
+					Time       string `json:"time"`
+					Message    string `json:"message"`
+					RequestID  string `json:"request_id"`
+					DurationMS *int64 `json:"duration_ms"`
+					Phase      string `json:"phase"`
+					AgentID    string `json:"agent_id"`
+					Transport  string `json:"transport"`
+					Code       string `json:"code"`
+				}
+				if err := decoder.Decode(&event); err != nil {
+					t.Fatal(err)
+				}
+				if event.RequestID == "" || event.RequestID != w.Header().Get("X-Request-ID") || event.Time == "" {
+					t.Fatalf("missing timestamp or request correlation: %+v", event)
+				}
+				if event.Message == "request failed" {
+					if event.Level != "warn" || event.Code != tt.code {
+						t.Fatalf("unexpected error log: %+v", event)
+					}
+				} else if event.Level != "info" || event.DurationMS == nil || *event.DurationMS < 0 {
+					t.Fatalf("missing phase/request duration: %+v", event)
+				}
+				if event.Phase == "delegation" && (event.AgentID != "go" || event.Transport != "GRPC") {
+					t.Fatalf("missing delegation metadata: %+v", event)
+				}
+				events[event.Message+":"+event.Phase] = true
+			}
+			if !events["request finished:"] || !events["phase finished:decision"] {
+				t.Fatal("missing request or decision log")
+			}
+			if tt.code == "" && !events["phase finished:delegation"] {
+				t.Fatal("missing delegation log")
+			}
+			if tt.code != "" && !events["request failed:"] {
+				t.Fatal("missing safe failure log")
+			}
+		})
 	}
 }
 
@@ -320,7 +398,11 @@ func BenchmarkBothTransports(b *testing.B) {
 	}
 	gs := grpc.NewServer()
 	a2agrpc.NewHandler(h).RegisterWith(gs)
-	go gs.Serve(l)
+	go func() {
+		if err := gs.Serve(l); err != nil {
+			b.Error(err)
+		}
+	}()
 	defer gs.Stop()
 	hs := httptest.NewUnstartedServer(nil)
 	jsonURL := "http://" + hs.Listener.Addr().String() + "/invoke"
@@ -335,7 +417,9 @@ func BenchmarkBothTransports(b *testing.B) {
 				if binding == "JSONRPC" {
 					card.SupportedInterfaces = card.SupportedInterfaces[:1]
 				}
-				json.NewEncoder(w).Encode(card)
+				if err := json.NewEncoder(w).Encode(card); err != nil {
+					b.Error(err)
+				}
 			}))
 			defer cardServer.Close()
 			ac := config.Agent{ID: "go", Card: cardServer.URL, Destinations: []string{jsonURL, grpcURL}, Timeout: time.Second, PollInterval: time.Millisecond, MaxPolls: 100}
@@ -343,7 +427,11 @@ func BenchmarkBothTransports(b *testing.B) {
 			if err != nil {
 				b.Fatal(err)
 			}
-			defer reg.Close()
+			defer func() {
+				if err := reg.Close(); err != nil {
+					b.Error(err)
+				}
+			}()
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
 				if _, err := reg.Agents["go"].Invoke(context.Background(), "identical Go work"); err != nil {
@@ -364,7 +452,11 @@ func TestRESTOverSocket(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	defer res.Body.Close()
+	defer func() {
+		if err := res.Body.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
 	body, err := io.ReadAll(res.Body)
 	if err != nil {
 		t.Fatal(err)
@@ -393,7 +485,11 @@ func TestConcurrentRequestsReuseClients(t *testing.T) {
 				errs <- err
 				return
 			}
-			defer res.Body.Close()
+			defer func() {
+				if err := res.Body.Close(); err != nil {
+					t.Error(err)
+				}
+			}()
 			var out Response
 			if err := json.NewDecoder(res.Body).Decode(&out); err != nil {
 				errs <- err

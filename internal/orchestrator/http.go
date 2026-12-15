@@ -7,7 +7,6 @@ import (
 	"errors"
 	"io"
 	"iter"
-	"log/slog"
 	"mime"
 	"net/http"
 	"strings"
@@ -20,6 +19,7 @@ import (
 	"github.com/ddtmachado/agent-routing-lab/internal/requestlog"
 	"github.com/ddtmachado/agent-routing-lab/internal/routing"
 	"github.com/google/uuid"
+	"github.com/rs/zerolog/log"
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/runner"
@@ -62,11 +62,11 @@ func (s *Service) messages(w http.ResponseWriter, r *http.Request) {
 	id := uuid.NewString()
 	w.Header().Set("X-Request-ID", id)
 	w.Header().Set("Content-Type", "application/json")
-	log := slog.Default().With("request_id", id)
-	ctx, cancel := context.WithTimeout(requestlog.With(r.Context(), log), s.Config.Server.Timeout)
+	logger := log.With().Str("request_id", id).Logger()
+	ctx, cancel := context.WithTimeout(requestlog.With(r.Context(), &logger), s.Config.Server.Timeout)
 	defer cancel()
 	start := time.Now()
-	defer func() { log.Info("request finished", "duration_ms", time.Since(start).Milliseconds()) }()
+	defer func() { logger.Info().Int64("duration_ms", time.Since(start).Milliseconds()).Msg("request finished") }()
 	select {
 	case s.slots <- struct{}{}:
 		defer func() { <-s.slots }()
@@ -80,7 +80,6 @@ func (s *Service) messages(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, s.Config.Server.MaxBody)
-	defer r.Body.Close()
 	data, err := io.ReadAll(r.Body)
 	if err != nil {
 		var size *http.MaxBytesError
@@ -122,12 +121,12 @@ func (s *Service) messages(w http.ResponseWriter, r *http.Request) {
 				status = 504
 			}
 		}
-		log.Warn("request failed", "code", code)
+		logger.Warn().Str("code", code).Msg("request failed")
 		writeError(w, id, code, status)
 		return
 	}
 	if err := json.NewEncoder(w).Encode(result); err != nil {
-		log.Warn("response write failed", "code", "client_write")
+		logger.Warn().Str("code", "client_write").Msg("response write failed")
 	}
 }
 
@@ -143,7 +142,7 @@ func writeError(w http.ResponseWriter, id, code string, status int) {
 	w.WriteHeader(status)
 	// No request, classifier or specialist data is included in public error details.
 	if err := json.NewEncoder(w).Encode(errorResponse{RequestID: id, Error: publicError{Code: code}}); err != nil {
-		slog.Warn("error response write failed", "request_id", id, "code", "client_write")
+		log.Warn().Str("request_id", id).Str("code", "client_write").Msg("error response write failed")
 	}
 }
 
@@ -155,7 +154,7 @@ func (s *Service) run(ctx context.Context, id, text string) (Response, error) {
 				log := requestlog.From(ic)
 				start := time.Now()
 				d, err := routing.Timed(ic, s.Classifier, ic.UserContent().Parts[0].Text, s.Config.Routing.Timeout)
-				log.Info("phase finished", "phase", "decision", "duration_ms", time.Since(start).Milliseconds())
+				log.Info().Str("phase", "decision").Int64("duration_ms", time.Since(start).Milliseconds()).Msg("phase finished")
 				if err != nil {
 					yield(nil, err)
 					return
@@ -173,7 +172,7 @@ func (s *Service) run(ctx context.Context, id, text string) (Response, error) {
 				result.AgentID, result.Transport, result.Routing = target, remote.Transport, meta
 				start = time.Now()
 				result.Answer, err = remote.Invoke(ic, ic.UserContent().Parts[0].Text)
-				log.Info("phase finished", "phase", "delegation", "agent_id", target, "transport", remote.Transport, "duration_ms", time.Since(start).Milliseconds())
+				log.Info().Str("phase", "delegation").Str("agent_id", target).Str("transport", remote.Transport).Int64("duration_ms", time.Since(start).Milliseconds()).Msg("phase finished")
 				if err != nil {
 					yield(nil, err)
 					return

@@ -78,7 +78,11 @@ func (r *Registry) add(ctx context.Context, ac config.Agent, dev bool) error {
 	if err != nil {
 		return fault.New("discovery_failed", err)
 	}
-	defer res.Body.Close()
+	defer func() {
+		if err := res.Body.Close(); err != nil {
+			requestlog.From(ctx).Warn().Str("code", "discovery_close").Msg("card response close failed")
+		}
+	}()
 	if res.StatusCode != 200 {
 		return fault.New("discovery_failed", fmt.Errorf("card HTTP status %d", res.StatusCode))
 	}
@@ -98,7 +102,7 @@ func (r *Registry) add(ctx context.Context, ac config.Agent, dev bool) error {
 	chosen := *iface
 	if chosen.ProtocolBinding == a2a.TransportProtocolGRPC {
 		u, _ := url.Parse(chosen.URL)
-		var tc credentials.TransportCredentials = credentials.NewTLS(&tls.Config{MinVersion: tls.VersionTLS12})
+		tc := credentials.NewTLS(&tls.Config{MinVersion: tls.VersionTLS12})
 		if u.Scheme == "grpc" {
 			tc = insecure.NewCredentials()
 		}
@@ -254,7 +258,7 @@ func (r *Remote) cancel(parent context.Context, id a2a.TaskID) {
 	defer cancel()
 	_, err := r.Client.CancelTask(ctx, &a2a.CancelTaskRequest{ID: id})
 	// Acknowledgement is not proof remote work stopped.
-	requestlog.From(parent).InfoContext(parent, "remote cancellation attempted", "acknowledged", err == nil)
+	requestlog.From(parent).Info().Bool("acknowledged", err == nil).Msg("remote cancellation attempted")
 }
 
 func messageText(m *a2a.Message) (string, error) {

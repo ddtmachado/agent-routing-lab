@@ -32,7 +32,11 @@ func TestReleasedBaselineBothBindings(t *testing.T) {
 	}
 	gs := grpc.NewServer()
 	a2agrpc.NewHandler(h).RegisterWith(gs)
-	go gs.Serve(l)
+	go func() {
+		if err := gs.Serve(l); err != nil {
+			t.Error(err)
+		}
+	}()
 	defer gs.Stop()
 	for _, binding := range []a2a.TransportProtocol{a2a.TransportProtocolGRPC, a2a.TransportProtocolJSONRPC} {
 		t.Run(string(binding), func(t *testing.T) {
@@ -46,7 +50,11 @@ func TestReleasedBaselineBothBindings(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer c.Destroy()
+			defer func() {
+				if err := c.Destroy(); err != nil {
+					t.Error(err)
+				}
+			}()
 			calls := 0
 			a, err := agent.New(agent.Config{Name: "explicit_router", Run: func(ic agent.InvocationContext) iter.Seq2[*session.Event, error] {
 				return func(yield func(*session.Event, error) bool) {

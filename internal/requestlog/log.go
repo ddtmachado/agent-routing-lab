@@ -3,20 +3,22 @@ package requestlog
 
 import (
 	"context"
-	"log/slog"
+
+	"github.com/rs/zerolog"
+	"github.com/rs/zerolog/log"
 )
 
 type key struct{}
 
 // With attaches a logger to the current request context.
-func With(ctx context.Context, l *slog.Logger) context.Context {
+func With(ctx context.Context, l *zerolog.Logger) context.Context {
 	return context.WithValue(ctx, key{}, l)
 }
 
 // From returns the request logger or the process default.
-func From(ctx context.Context) *slog.Logger {
-	if l, ok := ctx.Value(key{}).(*slog.Logger); ok {
+func From(ctx context.Context) *zerolog.Logger {
+	if l, ok := ctx.Value(key{}).(*zerolog.Logger); ok {
 		return l
 	}
-	return slog.Default()
+	return &log.Logger
 }
