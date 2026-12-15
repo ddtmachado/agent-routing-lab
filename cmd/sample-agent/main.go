@@ -5,24 +5,26 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"log/slog"
 	"net"
 	"net/http"
 	"os"
 	"os/signal"
+	"syscall"
 	"time"
 
 	a2agrpc "github.com/a2aproject/a2a-go/v2/a2agrpc/v1"
 	"github.com/ddtmachado/agent-routing-lab/internal/config"
 	"github.com/ddtmachado/agent-routing-lab/internal/demo"
+	"github.com/rs/zerolog"
+	"github.com/rs/zerolog/log"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
 )
 
 func main() {
-	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stdout, nil)))
+	log.Logger = zerolog.New(os.Stdout).Level(zerolog.InfoLevel).With().Timestamp().Logger()
 	if err := run(); err != nil {
-		slog.Error("sample-agent failure", "error", err)
+		log.Error().Err(err).Msg("sample-agent failure")
 		os.Exit(1)
 	}
 }
@@ -56,7 +58,7 @@ func run() error {
 		return err
 	}
 	hs := &http.Server{Addr: *httpAddr, Handler: http.MaxBytesHandler(demo.Mux(h, demo.Card(*role, scheme+*httpAddr+"/invoke", grpcURL)), 1<<20), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 16 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 8192}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	errs := make(chan error, 2)
 	var gs *grpc.Server
@@ -69,8 +71,7 @@ func run() error {
 		if *cert != "" {
 			creds, err := credentials.NewServerTLSFromFile(*cert, *key)
 			if err != nil {
-				l.Close()
-				return err
+				return errors.Join(err, l.Close())
 			}
 			opts = append(opts, grpc.Creds(creds))
 		}
@@ -86,7 +87,7 @@ func run() error {
 			errs <- hs.ListenAndServe()
 		}
 	}()
-	slog.Info("curated ADK agent started", "role", *role, "listen", *httpAddr, "grpc", *grpcAddr)
+	log.Info().Str("role", *role).Str("listen", *httpAddr).Str("grpc", *grpcAddr).Msg("curated ADK agent started")
 	select {
 	case err := <-errs:
 		if !errors.Is(err, http.ErrServerClosed) {

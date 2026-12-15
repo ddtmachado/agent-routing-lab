@@ -105,7 +105,9 @@ func TestAzureWireContract(t *testing.T) {
 					t.Error("wrong choice contract")
 				}
 				w.WriteHeader(tt.status)
-				w.Write([]byte(tt.body))
+				if _, err := w.Write([]byte(tt.body)); err != nil {
+					t.Error(err)
+				}
 			}))
 			defer s.Close()
 			a := &Azure{Endpoint: s.URL, Deployment: "deployment", Instructions: "select one", Criteria: p.Criteria, Credential: testCredential{}, Client: s.Client()}

@@ -57,6 +57,33 @@ An unreachable or invalid card prevents startup; configuration is not partially
 accepted. `GET /healthz` returns 204 once initialization completed; it is not a
 continuous downstream health check.
 
+## Linux quick start
+
+Install Go **1.26.10 or newer**, Git, Bash, curl, and Python 3 (used for port
+checks and JSON smoke assertions). From the repository root:
+
+```bash
+go mod download
+bash scripts/demo.sh
+```
+
+Like the PowerShell script, this builds and starts four local processes,
+checks readiness, writes logs to `logs/`, and stops only its own children on
+Ctrl+C, SIGTERM, or failure. Ports 8080..8083 and 9081 must be free.
+Both Go commands handle SIGINT and SIGTERM for shutdown.
+
+```bash
+curl --fail-with-body http://127.0.0.1:8080/v1/messages \
+  -H 'Content-Type: application/json' -d '{"message":"Go error handling"}'
+bash scripts/demo.sh --smoke
+```
+
+The smoke command exits after checking both transports and both fallback cases,
+and requires the offline profile and mock backend; it makes no paid calls.
+To explicitly select an Azure profile after configuring credentials and
+deployment settings below, use `bash scripts/demo.sh --config configs/azure.yaml`.
+Configuration paths with spaces are supported.
+
 ## REST and failure contract
 
 `POST /v1/messages`, `Content-Type: application/json`, body:
@@ -162,7 +189,8 @@ was received, cancellation is impossible.
 These are conservative learning limits, not capacity guarantees. The default
 agent polling budget is about 4 seconds within an 8-second total agent deadline,
 also bounded by the remaining REST deadline. Discovery occurs once at startup.
-HTTP/gRPC responses are bounded to 1 MiB. Structured logs contain generated
+HTTP/gRPC responses are bounded to 1 MiB. Zerolog writes timestamped JSON logs
+to stdout at info level and above. Structured logs contain generated
 request IDs, selected role/binding, phase durations and safe error codes, never
 request bodies, routing prompts or secrets. Full OpenTelemetry is deferred.
 
@@ -208,7 +236,14 @@ your own opt-in run and representative labeled evaluation.
 
 ## Verification and learning measurements
 
+Linting uses [golangci-lint](https://golangci-lint.run/docs/welcome/install/local/)
+**v2.16.0**, pinned in CI. Install the matching release binary for your OS and
+add it to `PATH`. The minimal v2 `.golangci.yml` uses the standard defaults:
+errcheck, govet, ineffassign, staticcheck, and unused; no extra presets or
+blanket exclusions.
+
 ```powershell
+golangci-lint run
 go test ./... -count=1
 go vet ./...
 go build ./cmd/...
@@ -217,6 +252,10 @@ gofmt -l cmd internal
 go test .\internal\routing -run TestOfflineFixtureEvaluation -v -count=1
 go test .\internal\orchestrator -run '^$' -bench BenchmarkBothTransports -benchtime=10x
 ```
+
+On Linux, `bash scripts/verify.sh` checks formatting, shell syntax, lint, vet,
+tests, builds, and the offline four-process smoke. To additionally run the race
+detector, use `go test -race ./... -count=1` with cgo and a compatible C compiler.
 
 Tests use actual local gRPC/JSON-RPC servers for preference, JSON-only
 selection and ambiguous-failure non-replay; they exercise the REST -> ADK ->
@@ -227,7 +266,8 @@ and elapsed time; it does not demonstrate real model accuracy. The benchmark
 runs identical curated work on both bindings; timings are host-specific and
 include polling/scheduling effects. No gRPC speedup is promised.
 
-GitHub Actions runs Windows/native smoke plus Linux tests with `-race`.
+GitHub Actions runs golangci-lint, Windows/native and Linux shell smoke, plus
+Linux tests with `-race`.
 Local `go test -race ./...` requires cgo and a compatible C compiler; stock
 Windows installations may lack them. A skipped local race check is not a pass.
 See [baseline](docs/baseline.md) for pinned framework evidence.

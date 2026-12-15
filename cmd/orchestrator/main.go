@@ -4,22 +4,24 @@ import (
 	"context"
 	"errors"
 	"flag"
-	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
+	"syscall"
 	"time"
 
 	"github.com/ddtmachado/agent-routing-lab/internal/config"
 	"github.com/ddtmachado/agent-routing-lab/internal/delegation"
 	"github.com/ddtmachado/agent-routing-lab/internal/orchestrator"
 	"github.com/ddtmachado/agent-routing-lab/internal/routing"
+	"github.com/rs/zerolog"
+	"github.com/rs/zerolog/log"
 )
 
 func main() {
-	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stdout, nil)))
+	log.Logger = zerolog.New(os.Stdout).Level(zerolog.InfoLevel).With().Timestamp().Logger()
 	if err := run(); err != nil {
-		slog.Error("startup or server failure", "error", err)
+		log.Error().Err(err).Msg("startup or server failure")
 		os.Exit(1)
 	}
 }
@@ -31,7 +33,7 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	registry, err := delegation.New(ctx, c)
 	if err != nil {
@@ -39,7 +41,7 @@ func run() error {
 	}
 	defer func() {
 		if err := registry.Close(); err != nil {
-			slog.Error("client cleanup failed", "error", err)
+			log.Error().Err(err).Msg("client cleanup failed")
 		}
 	}()
 	p := routing.NewPolicy(c)
@@ -56,7 +58,7 @@ func run() error {
 			done <- srv.ListenAndServe()
 		}
 	}()
-	slog.Info("orchestrator started", "listen", c.Server.Listen, "backend", c.Routing.Backend)
+	log.Info().Str("listen", c.Server.Listen).Str("backend", c.Routing.Backend).Msg("orchestrator started")
 	select {
 	case err := <-done:
 		if errors.Is(err, http.ErrServerClosed) {

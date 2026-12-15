@@ -109,7 +109,7 @@ func (c Config) Validate() error {
 	if err != nil || !validPort(port) {
 		return fmt.Errorf("server.listen must be host:port with port 1..65535")
 	}
-	if !(c.Development && loopback(host)) && (c.Server.TLSCert == "" || c.Server.TLSKey == "") {
+	if (!c.Development || !loopback(host)) && (c.Server.TLSCert == "" || c.Server.TLSKey == "") {
 		return fmt.Errorf("TLS required outside explicit loopback development")
 	}
 	if (c.Server.TLSCert == "") != (c.Server.TLSKey == "") {
@@ -127,10 +127,10 @@ func (c Config) Validate() error {
 	if c.Routing.Backend == "azure" {
 		u, err := url.Parse(c.Routing.Endpoint)
 		if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || (u.Path != "" && u.Path != "/") {
-			return fmt.Errorf("Azure endpoint must be an HTTPS resource origin")
+			return fmt.Errorf("azure endpoint must be an HTTPS resource origin")
 		}
 		if strings.TrimSpace(c.Routing.Deployment) == "" {
-			return fmt.Errorf("Azure deployment required")
+			return fmt.Errorf("azure deployment required")
 		}
 	}
 	if len(c.Agents) < 3 || len(c.Agents) > 16 {
@@ -183,7 +183,7 @@ func URL(raw string, development, grpc bool) error {
 	}
 	secure := u.Scheme == "https" || (grpc && u.Scheme == "grpcs")
 	plain := u.Scheme == "http" || (grpc && u.Scheme == "grpc")
-	if !secure && !(plain && development && loopback(u.Hostname())) {
+	if !secure && (!plain || !development || !loopback(u.Hostname())) {
 		return fmt.Errorf("TLS required unless explicit loopback development")
 	}
 	if (u.Scheme == "grpc" || u.Scheme == "grpcs") && u.Path != "" {

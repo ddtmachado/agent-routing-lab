@@ -17,6 +17,7 @@ import (
 	"github.com/Azure/azure-sdk-for-go/sdk/azidentity"
 	"github.com/ddtmachado/agent-routing-lab/internal/config"
 	"github.com/ddtmachado/agent-routing-lab/internal/fault"
+	"github.com/ddtmachado/agent-routing-lab/internal/requestlog"
 )
 
 // Decision is actual backend output, before application fallback policy.
@@ -172,7 +173,11 @@ func (a *Azure) Classify(ctx context.Context, text string) (Decision, error) {
 	if err != nil {
 		return Decision{}, fault.New("classifier_unavailable", err)
 	}
-	defer res.Body.Close()
+	defer func() {
+		if err := res.Body.Close(); err != nil {
+			requestlog.From(ctx).Warn().Str("code", "classifier_close").Msg("classifier response close failed")
+		}
+	}()
 	if res.StatusCode != http.StatusOK {
 		return Decision{}, fault.New("classifier_unavailable", fmt.Errorf("Decision HTTP status %d", res.StatusCode))
 	}
