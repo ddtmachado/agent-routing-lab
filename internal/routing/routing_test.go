@@ -138,8 +138,7 @@ func TestAzureWireContract(t *testing.T) {
 			}
 
 			if tt.name == "malformed" {
-				var syntaxErr *json.SyntaxError
-				if !errors.As(err, &syntaxErr) {
+				if _, ok := errors.AsType[*json.SyntaxError](err); !ok {
 					t.Fatalf("lost JSON syntax cause: %v", err)
 				}
 			}
