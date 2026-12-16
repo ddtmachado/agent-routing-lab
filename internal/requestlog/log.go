@@ -20,5 +20,6 @@ func From(ctx context.Context) *zerolog.Logger {
 	if l, ok := ctx.Value(key{}).(*zerolog.Logger); ok {
 		return l
 	}
+
 	return &log.Logger
 }

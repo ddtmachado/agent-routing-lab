@@ -26,7 +26,8 @@ go mod download
 
 The script builds and starts exactly four local processes, checks readiness,
 and keeps them running until Ctrl+C. It stops only the process IDs it owns.
-Ports 8080..8083 and 9081 must be free. Logs go to ignored `.\logs`.
+Ports 8080..8083 and 9081 must be free. Logs stream directly to the current
+terminal; stdout and stderr are inherited, not split into files.
 If script execution is disallowed by your policy, use the manual commands below;
 do not bypass an organization policy.
 
@@ -68,7 +69,7 @@ bash scripts/demo.sh
 ```
 
 Like the PowerShell script, this builds and starts four local processes,
-checks readiness, writes logs to `logs/`, and stops only its own children on
+checks readiness, streams logs to the current terminal, and stops only its own children on
 Ctrl+C, SIGTERM, or failure. Ports 8080..8083 and 9081 must be free.
 Both Go commands handle SIGINT and SIGTERM for shutdown.
 
@@ -238,9 +239,14 @@ your own opt-in run and representative labeled evaluation.
 
 Linting uses [golangci-lint](https://golangci-lint.run/docs/welcome/install/local/)
 **v2.16.0**, pinned in CI. Install the matching release binary for your OS and
-add it to `PATH`. The minimal v2 `.golangci.yml` uses the standard defaults:
-errcheck, govet, ineffassign, staticcheck, and unused; no extra presets or
-blanket exclusions.
+add it to `PATH`. The v2 `.golangci.yml` uses the standard defaults
+(errcheck, govet, ineffassign, staticcheck, and unused), plus ireturn, modernize,
+noctx, tagalign, testpackage, wsl_v5, whitespace, iface, and canonicalheader.
+Tests use external packages except focused white-box cases in
+`*_internal_test.go`, following testpackage's default convention. Narrow
+`ireturn` exceptions retain the SDK-required method signatures and the
+backend-selection factory. The enabled `gofmt` formatter checks Go formatting; run
+`golangci-lint run --fix` to apply formatting and supported lint fixes.
 
 ```powershell
 golangci-lint run

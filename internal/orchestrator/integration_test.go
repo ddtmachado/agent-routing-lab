@@ -1,4 +1,4 @@
-package orchestrator
+package orchestrator_test
 
 import (
 	"bytes"
@@ -22,6 +22,7 @@ import (
 	"github.com/ddtmachado/agent-routing-lab/internal/delegation"
 	"github.com/ddtmachado/agent-routing-lab/internal/demo"
 	"github.com/ddtmachado/agent-routing-lab/internal/fault"
+	"github.com/ddtmachado/agent-routing-lab/internal/orchestrator"
 	"github.com/ddtmachado/agent-routing-lab/internal/routing"
 	"github.com/rs/zerolog"
 	"github.com/rs/zerolog/log"
@@ -41,120 +42,152 @@ type fixture struct {
 
 func setup(t *testing.T) *fixture {
 	t.Helper()
+
 	c, err := config.Load(filepath.Join("..", "..", "configs", "offline.yaml"))
 	if err != nil {
 		t.Fatal(err)
 	}
+
 	f := &fixture{c: c, cancelObserved: make(chan struct{})}
 	for i := range f.c.Agents {
 		ac := &f.c.Agents[i]
+
 		h, err := demo.Handler(ac.ID)
 		if err != nil {
 			t.Fatal(err)
 		}
+
 		hs := httptest.NewUnstartedServer(nil)
 		jsonURL := "http://" + hs.Listener.Addr().String() + "/invoke"
 		grpcURL := ""
+
 		if ac.ID == "go" {
-			l, err := net.Listen("tcp", "127.0.0.1:0")
+			l, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
 			if err != nil {
 				t.Fatal(err)
 			}
+
 			grpcURL = "grpc://" + l.Addr().String()
 			gs := grpc.NewServer(grpc.UnaryInterceptor(func(ctx context.Context, req any, info *grpc.UnaryServerInfo, next grpc.UnaryHandler) (any, error) {
 				if strings.HasSuffix(info.FullMethod, "/SendMessage") {
 					f.grpcCalls.Add(1)
+
 					if f.block.Load() {
 						<-ctx.Done()
 						close(f.cancelObserved)
+
 						return nil, status.FromContextError(ctx.Err()).Err()
 					}
+
 					out, err := next(ctx, req)
+
 					if f.ambiguous.Load() {
 						return nil, status.Error(codes.Unavailable, "reply lost after dispatch")
 					}
+
 					return out, err
 				}
+
 				return next(ctx, req)
 			}))
+
 			a2agrpc.NewHandler(h).RegisterWith(gs)
 			go func() {
 				if err := gs.Serve(l); err != nil {
 					t.Error(err)
 				}
 			}()
+
 			t.Cleanup(gs.Stop)
 		}
+
 		mux := demo.Mux(h, demo.Card(ac.ID, jsonURL, grpcURL))
 		role := ac.ID
 		hs.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if role == "go" && r.Method == "POST" {
 				f.jsonCalls.Add(1)
 			}
+
 			mux.ServeHTTP(w, r)
 		})
 		hs.Start()
 		t.Cleanup(hs.Close)
 		ac.Card = hs.URL + "/.well-known/agent-card.json"
+
 		ac.Destinations = []string{jsonURL}
 		if grpcURL != "" {
 			ac.Destinations = append(ac.Destinations, grpcURL)
 		}
+
 		ac.Timeout = 3 * time.Second
 	}
+
 	f.registry, err = delegation.New(context.Background(), f.c)
 	if err != nil {
 		t.Fatal(err)
 	}
+
 	t.Cleanup(func() {
 		if err := f.registry.Close(); err != nil {
 			t.Error(err)
 		}
 	})
+
 	return f
 }
 
 func TestGRPCDeadlinePropagatesWithoutReplay(t *testing.T) {
 	f := setup(t)
+
 	remote := f.registry.Agents["go"]
 	if _, err := remote.Invoke(context.Background(), "warm connection"); err != nil {
 		t.Fatal(err)
 	}
+
 	f.block.Store(true)
+
 	remote.Config.Timeout = 30 * time.Millisecond
+
 	_, err := remote.Invoke(context.Background(), "canceled request")
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("error=%v", err)
 	}
+
 	select {
 	case <-f.cancelObserved:
 	case <-time.After(time.Second):
 		t.Fatal("server did not observe cancellation")
 	}
+
 	if f.grpcCalls.Load() != 2 || f.jsonCalls.Load() != 0 {
 		t.Fatal("unexpected duplicate dispatch")
 	}
 }
 
-func request(t *testing.T, h http.Handler, body string) (*httptest.ResponseRecorder, Response) {
+func request(t *testing.T, h http.Handler, body string) (*httptest.ResponseRecorder, orchestrator.Response) {
 	t.Helper()
-	r := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body))
+
+	r := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/messages", strings.NewReader(body))
 	r.Header.Set("Content-Type", "application/json")
+
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, r)
-	var out Response
+
+	var out orchestrator.Response
 	if w.Code == 200 {
 		if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
 			t.Fatal(err)
 		}
 	}
+
 	return w, out
 }
 
 func TestEndToEndThreeRolesAndOneDispatch(t *testing.T) {
 	f := setup(t)
 	p := routing.NewPolicy(f.c)
-	s := New(f.c, routing.Mock{Criteria: p.Criteria}, f.registry)
+	s := orchestrator.New(f.c, routing.Mock{Criteria: p.Criteria}, f.registry)
+
 	for _, tt := range []struct{ text, id, transport, reason string }{
 		{"Go error handling", "go", "GRPC", ""},
 		{"Explain architecture", "architecture", "JSONRPC", ""},
@@ -163,12 +196,14 @@ func TestEndToEndThreeRolesAndOneDispatch(t *testing.T) {
 	} {
 		t.Run(tt.id+tt.reason, func(t *testing.T) {
 			b, _ := json.Marshal(map[string]string{"message": tt.text})
+
 			w, out := request(t, s.Handler(), string(b))
 			if w.Code != 200 || out.AgentID != tt.id || out.Transport != tt.transport || out.Routing.FallbackReason != tt.reason || !strings.Contains(out.Answer, "Curated") || out.RequestID == "" || out.Routing.Backend != "mock" {
 				t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
 			}
 		})
 	}
+
 	if f.grpcCalls.Load() != 1 || f.jsonCalls.Load() != 0 {
 		t.Fatalf("dual binding calls: grpc=%d json=%d", f.grpcCalls.Load(), f.jsonCalls.Load())
 	}
@@ -176,6 +211,7 @@ func TestEndToEndThreeRolesAndOneDispatch(t *testing.T) {
 
 func TestRequestLogsKeepCorrelationAndExcludeSensitiveData(t *testing.T) {
 	f := setup(t)
+
 	p := routing.NewPolicy(f.c)
 	for _, tt := range []struct {
 		name       string
@@ -190,18 +226,25 @@ func TestRequestLogsKeepCorrelationAndExcludeSensitiveData(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			var output bytes.Buffer
+
 			previous := log.Logger
 			log.Logger = zerolog.New(zerolog.SyncWriter(&output)).With().Timestamp().Logger()
+
 			t.Cleanup(func() { log.Logger = previous })
-			s := New(f.c, tt.classifier, f.registry)
+
+			s := orchestrator.New(f.c, tt.classifier, f.registry)
+
 			w, _ := request(t, s.Handler(), `{"message":"Go DO_NOT_LOG user body"}`)
 			if w.Code != tt.status {
 				t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
 			}
+
 			if strings.Contains(output.String(), "DO_NOT_LOG") {
 				t.Fatal("sensitive content appeared in logs")
 			}
+
 			events := make(map[string]bool)
+
 			decoder := json.NewDecoder(&output)
 			for decoder.More() {
 				var event struct {
@@ -218,9 +261,11 @@ func TestRequestLogsKeepCorrelationAndExcludeSensitiveData(t *testing.T) {
 				if err := decoder.Decode(&event); err != nil {
 					t.Fatal(err)
 				}
+
 				if event.RequestID == "" || event.RequestID != w.Header().Get("X-Request-ID") || event.Time == "" {
 					t.Fatalf("missing timestamp or request correlation: %+v", event)
 				}
+
 				if event.Message == "request failed" {
 					if event.Level != "warn" || event.Code != tt.code {
 						t.Fatalf("unexpected error log: %+v", event)
@@ -228,17 +273,22 @@ func TestRequestLogsKeepCorrelationAndExcludeSensitiveData(t *testing.T) {
 				} else if event.Level != "info" || event.DurationMS == nil || *event.DurationMS < 0 {
 					t.Fatalf("missing phase/request duration: %+v", event)
 				}
+
 				if event.Phase == "delegation" && (event.AgentID != "go" || event.Transport != "GRPC") {
 					t.Fatalf("missing delegation metadata: %+v", event)
 				}
+
 				events[event.Message+":"+event.Phase] = true
 			}
+
 			if !events["request finished:"] || !events["phase finished:decision"] {
 				t.Fatal("missing request or decision log")
 			}
+
 			if tt.code == "" && !events["phase finished:delegation"] {
 				t.Fatal("missing delegation log")
 			}
+
 			if tt.code != "" && !events["request failed:"] {
 				t.Fatal("missing safe failure log")
 			}
@@ -250,11 +300,13 @@ func TestAmbiguousGRPCFailureNeverReplayed(t *testing.T) {
 	f := setup(t)
 	f.ambiguous.Store(true)
 	p := routing.NewPolicy(f.c)
-	s := New(f.c, routing.Mock{Criteria: p.Criteria}, f.registry)
+	s := orchestrator.New(f.c, routing.Mock{Criteria: p.Criteria}, f.registry)
+
 	w, _ := request(t, s.Handler(), `{"message":"Go errors"}`)
 	if w.Code != 502 || !strings.Contains(w.Body.String(), "agent_execution") {
 		t.Fatalf("%d %s", w.Code, w.Body.String())
 	}
+
 	if f.grpcCalls.Load() != 1 || f.jsonCalls.Load() != 0 {
 		t.Fatalf("ambiguous failure replayed: grpc=%d json=%d", f.grpcCalls.Load(), f.jsonCalls.Load())
 	}
@@ -271,11 +323,13 @@ type countingClient struct {
 	fail  bool
 }
 
-func (c *countingClient) SendMessage(context.Context, *a2a.SendMessageRequest) (a2a.SendMessageResult, error) {
+func (c *countingClient) SendMessage(context.Context, *a2a.SendMessageRequest) (a2a.SendMessageResult, error) { //nolint:ireturn // Implements the official A2A method signature.
 	c.calls.Add(1)
+
 	if c.fail {
 		return nil, errors.New("upstream failure")
 	}
+
 	return a2a.NewMessage(a2a.MessageRoleAgent, a2a.NewTextPart("fallback")), nil
 }
 func (c *countingClient) GetTask(context.Context, *a2a.GetTaskRequest) (*a2a.Task, error) {
@@ -290,15 +344,19 @@ func TestPolicyNeverDispatchesOnClassifierErrorsAndFallbackNeverRecurses(t *test
 	if err != nil {
 		t.Fatal(err)
 	}
+
 	p := routing.NewPolicy(c)
+
 	d, err := (routing.Mock{Criteria: p.Criteria}).Classify(context.Background(), "unrelated")
 	if err != nil {
 		t.Fatal(err)
 	}
+
 	low, err := (routing.Mock{Criteria: p.Criteria}).Classify(context.Background(), "ambiguous")
 	if err != nil {
 		t.Fatal(err)
 	}
+
 	for _, tt := range []struct {
 		name          string
 		decision      routing.Decision
@@ -316,7 +374,8 @@ func TestPolicyNeverDispatchesOnClassifierErrorsAndFallbackNeverRecurses(t *test
 		t.Run(tt.name, func(t *testing.T) {
 			client := &countingClient{fail: tt.fail}
 			reg := &delegation.Registry{Agents: map[string]*delegation.Remote{"general": {Client: client, Config: c.Agents[2], Transport: "JSONRPC"}}}
-			s := New(c, classifierFunc(func(context.Context, string) (routing.Decision, error) { return tt.decision, tt.err }), reg)
+			s := orchestrator.New(c, classifierFunc(func(context.Context, string) (routing.Decision, error) { return tt.decision, tt.err }), reg)
+
 			w, _ := request(t, s.Handler(), `{"message":"test"}`)
 			if w.Code != tt.status || int(client.calls.Load()) != tt.calls || strings.Contains(w.Body.String(), "secret") {
 				t.Fatalf("status=%d calls=%d body=%s", w.Code, client.calls.Load(), w.Body.String())
@@ -330,7 +389,8 @@ func TestRESTInputBounds(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := New(c, classifierFunc(func(context.Context, string) (routing.Decision, error) {
+
+	s := orchestrator.New(c, classifierFunc(func(context.Context, string) (routing.Decision, error) {
 		t.Fatal("invalid input reached inference")
 		return routing.Decision{}, nil
 	}), nil)
@@ -340,33 +400,10 @@ func TestRESTInputBounds(t *testing.T) {
 			t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
 		}
 	}
+
 	w, _ := request(t, s.Handler(), `{"message":"`+strings.Repeat("x", int(c.Server.MaxBody))+`"}`)
 	if w.Code != 413 {
 		t.Fatalf("status=%d", w.Code)
-	}
-}
-
-func TestRESTMediaAndConcurrencyBounds(t *testing.T) {
-	c, err := config.Load(filepath.Join("..", "..", "configs", "offline.yaml"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	c.Server.MaxInFlight = 1
-	s := New(c, classifierFunc(func(context.Context, string) (routing.Decision, error) {
-		t.Fatal("invalid request reached inference")
-		return routing.Decision{}, nil
-	}), nil)
-	r := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(`{"message":"x"}`))
-	w := httptest.NewRecorder()
-	s.Handler().ServeHTTP(w, r)
-	if w.Code != 415 {
-		t.Fatalf("status=%d", w.Code)
-	}
-	s.slots <- struct{}{}
-	w, _ = request(t, s.Handler(), `{"message":"x"}`)
-	<-s.slots
-	if w.Code != 503 || !strings.Contains(w.Body.String(), "overloaded") {
-		t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
 	}
 }
 
@@ -374,12 +411,14 @@ func TestMaximumRESTBodyLeavesRoomForA2AEncoding(t *testing.T) {
 	f := setup(t)
 	f.c.Server.MaxBody = 65536
 	p := routing.NewPolicy(f.c)
-	s := New(f.c, routing.Mock{Criteria: p.Criteria}, f.registry)
+	s := orchestrator.New(f.c, routing.Mock{Criteria: p.Criteria}, f.registry)
+
 	for _, prefix := range []string{"Go errors ", "Explain architecture "} {
 		body := `{"message":"` + prefix + strings.Repeat("<", 65536-len(prefix)-14) + `"}`
 		if len(body) != 65536 {
 			t.Fatalf("fixture bytes=%d", len(body))
 		}
+
 		w, _ := request(t, s.Handler(), body)
 		if w.Code != 200 {
 			t.Fatalf("maximum body rejected: %d %s", w.Code, w.Body.String())
@@ -392,24 +431,31 @@ func BenchmarkBothTransports(b *testing.B) {
 	if err != nil {
 		b.Fatal(err)
 	}
-	l, err := net.Listen("tcp", "127.0.0.1:0")
+
+	l, err := (&net.ListenConfig{}).Listen(b.Context(), "tcp", "127.0.0.1:0")
 	if err != nil {
 		b.Fatal(err)
 	}
+
 	gs := grpc.NewServer()
+
 	a2agrpc.NewHandler(h).RegisterWith(gs)
 	go func() {
 		if err := gs.Serve(l); err != nil {
 			b.Error(err)
 		}
 	}()
+
 	defer gs.Stop()
+
 	hs := httptest.NewUnstartedServer(nil)
 	jsonURL := "http://" + hs.Listener.Addr().String() + "/invoke"
 	grpcURL := "grpc://" + l.Addr().String()
 	hs.Config.Handler = demo.Mux(h, demo.Card("go", jsonURL, grpcURL))
+
 	hs.Start()
 	defer hs.Close()
+
 	for _, binding := range []string{"GRPC", "JSONRPC"} {
 		b.Run(binding, func(b *testing.B) {
 			cardServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -417,22 +463,28 @@ func BenchmarkBothTransports(b *testing.B) {
 				if binding == "JSONRPC" {
 					card.SupportedInterfaces = card.SupportedInterfaces[:1]
 				}
+
 				if err := json.NewEncoder(w).Encode(card); err != nil {
 					b.Error(err)
 				}
 			}))
 			defer cardServer.Close()
+
 			ac := config.Agent{ID: "go", Card: cardServer.URL, Destinations: []string{jsonURL, grpcURL}, Timeout: time.Second, PollInterval: time.Millisecond, MaxPolls: 100}
+
 			reg, err := delegation.New(context.Background(), config.Config{Development: true, Agents: []config.Agent{ac}})
 			if err != nil {
 				b.Fatal(err)
 			}
+
 			defer func() {
 				if err := reg.Close(); err != nil {
 					b.Error(err)
 				}
 			}()
+
 			b.ResetTimer()
+
 			for i := 0; i < b.N; i++ {
 				if _, err := reg.Agents["go"].Invoke(context.Background(), "identical Go work"); err != nil {
 					b.Fatal(err)
@@ -445,9 +497,18 @@ func BenchmarkBothTransports(b *testing.B) {
 func TestRESTOverSocket(t *testing.T) {
 	f := setup(t)
 	p := routing.NewPolicy(f.c)
-	hs := httptest.NewServer(New(f.c, routing.Mock{Criteria: p.Criteria}, f.registry).Handler())
+
+	hs := httptest.NewServer(orchestrator.New(f.c, routing.Mock{Criteria: p.Criteria}, f.registry).Handler())
 	defer hs.Close()
-	res, err := http.Post(hs.URL+"/v1/messages", "application/json", bytes.NewBufferString(`{"message":"What is A2A?"}`))
+
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, hs.URL+"/v1/messages", bytes.NewBufferString(`{"message":"What is A2A?"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	req.Header.Set("Content-Type", "application/json")
+
+	res, err := hs.Client().Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -457,10 +518,12 @@ func TestRESTOverSocket(t *testing.T) {
 			t.Error(err)
 		}
 	}()
+
 	body, err := io.ReadAll(res.Body)
 	if err != nil {
 		t.Fatal(err)
 	}
+
 	if res.StatusCode != 200 || !bytes.Contains(body, []byte(`"agent_id":"architecture"`)) {
 		t.Fatalf("%d %s", res.StatusCode, body)
 	}
@@ -469,42 +532,62 @@ func TestRESTOverSocket(t *testing.T) {
 func TestConcurrentRequestsReuseClients(t *testing.T) {
 	f := setup(t)
 	p := routing.NewPolicy(f.c)
-	hs := httptest.NewServer(New(f.c, routing.Mock{Criteria: p.Criteria}, f.registry).Handler())
+
+	hs := httptest.NewServer(orchestrator.New(f.c, routing.Mock{Criteria: p.Criteria}, f.registry).Handler())
 	defer hs.Close()
+
 	errs := make(chan error, 12)
+
 	var wg sync.WaitGroup
+
 	for i := range 12 {
 		text, want, binding := "Go errors", "go", "GRPC"
 		if i%2 != 0 {
 			text, want, binding = "Explain architecture", "architecture", "JSONRPC"
 		}
+
 		wg.Go(func() {
 			body, _ := json.Marshal(map[string]string{"message": text})
-			res, err := hs.Client().Post(hs.URL+"/v1/messages", "application/json", bytes.NewReader(body))
+
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, hs.URL+"/v1/messages", bytes.NewReader(body))
 			if err != nil {
 				errs <- err
 				return
 			}
+
+			req.Header.Set("Content-Type", "application/json")
+
+			res, err := hs.Client().Do(req)
+			if err != nil {
+				errs <- err
+				return
+			}
+
 			defer func() {
 				if err := res.Body.Close(); err != nil {
 					t.Error(err)
 				}
 			}()
-			var out Response
+
+			var out orchestrator.Response
 			if err := json.NewDecoder(res.Body).Decode(&out); err != nil {
 				errs <- err
 				return
 			}
+
 			if res.StatusCode != 200 || out.AgentID != want || out.Transport != binding || out.Answer == "" {
 				errs <- errors.New("concurrent request did not reach its selected agent/binding")
 			}
 		})
 	}
+
 	wg.Wait()
 	close(errs)
+
 	for err := range errs {
 		t.Error(err)
 	}
+
 	if f.grpcCalls.Load() != 6 || f.jsonCalls.Load() != 0 {
 		t.Fatalf("dispatches: grpc=%d json=%d", f.grpcCalls.Load(), f.jsonCalls.Load())
 	}
