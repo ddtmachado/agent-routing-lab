@@ -1,4 +1,4 @@
-package config
+package config_test
 
 import (
 	"os"
@@ -6,41 +6,48 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/ddtmachado/agent-routing-lab/internal/config"
 )
 
 func TestLoadValidationAndPrecedence(t *testing.T) {
-	c, err := Load(filepath.Join("..", "..", "configs", "offline.yaml"))
+	c, err := config.Load(filepath.Join("..", "..", "configs", "offline.yaml"))
 	if err != nil {
 		t.Fatal(err)
 	}
+
 	if c.Routing.Backend != "mock" || c.Server.MaxBody != 16384 {
 		t.Fatalf("unexpected config: %+v", c)
 	}
+
 	t.Setenv("LAB_ROUTING_THRESHOLD", "0.8")
-	c, err = Load(filepath.Join("..", "..", "configs", "offline.yaml"))
+
+	c, err = config.Load(filepath.Join("..", "..", "configs", "offline.yaml"))
 	if err != nil {
 		t.Fatal(err)
 	}
+
 	if c.Routing.Threshold != 0.8 {
 		t.Fatal("environment did not override YAML")
 	}
+
 	tests := []struct {
 		name   string
-		change func(*Config)
+		change func(*config.Config)
 	}{
-		{"duplicate", func(c *Config) { c.Agents[1].ID = c.Agents[0].ID }},
-		{"fallback", func(c *Config) { c.Routing.Fallback = "missing" }},
-		{"prompt", func(c *Config) { c.Routing.Instructions = " " }},
-		{"threshold", func(c *Config) { c.Routing.Threshold = 1.1 }},
-		{"timeout", func(c *Config) { c.Server.Timeout = 61 * time.Second }},
-		{"body bound", func(c *Config) { c.Server.MaxBody = 65537 }},
-		{"listen port", func(c *Config) { c.Server.Listen = "127.0.0.1:70000" }},
-		{"public plaintext", func(c *Config) { c.Server.Listen = "0.0.0.0:8080" }},
-		{"untrusted HTTP", func(c *Config) { c.Agents[0].Card = "http://example.com/card" }},
-		{"negative polls", func(c *Config) { c.Agents[0].MaxPolls = -1 }},
-		{"mock roles", func(c *Config) { c.Agents[0].ID = "renamed" }},
-		{"credential leak", func(c *Config) { c.Agents[0].Destinations = []string{"https://user:pass@example.com"} }},
-		{"azure origin", func(c *Config) {
+		{"duplicate", func(c *config.Config) { c.Agents[1].ID = c.Agents[0].ID }},
+		{"fallback", func(c *config.Config) { c.Routing.Fallback = "missing" }},
+		{"prompt", func(c *config.Config) { c.Routing.Instructions = " " }},
+		{"threshold", func(c *config.Config) { c.Routing.Threshold = 1.1 }},
+		{"timeout", func(c *config.Config) { c.Server.Timeout = 61 * time.Second }},
+		{"body bound", func(c *config.Config) { c.Server.MaxBody = 65537 }},
+		{"listen port", func(c *config.Config) { c.Server.Listen = "127.0.0.1:70000" }},
+		{"public plaintext", func(c *config.Config) { c.Server.Listen = "0.0.0.0:8080" }},
+		{"untrusted HTTP", func(c *config.Config) { c.Agents[0].Card = "http://example.com/card" }},
+		{"negative polls", func(c *config.Config) { c.Agents[0].MaxPolls = -1 }},
+		{"mock roles", func(c *config.Config) { c.Agents[0].ID = "renamed" }},
+		{"credential leak", func(c *config.Config) { c.Agents[0].Destinations = []string{"https://user:pass@example.com"} }},
+		{"azure origin", func(c *config.Config) {
 			c.Routing.Backend = "azure"
 			c.Routing.Endpoint = "https://example.com/path"
 			c.Routing.Deployment = "decision"
@@ -49,8 +56,9 @@ func TestLoadValidationAndPrecedence(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			copy := c
-			copy.Agents = append([]Agent(nil), c.Agents...)
+			copy.Agents = append([]config.Agent(nil), c.Agents...)
 			tt.change(&copy)
+
 			if copy.Validate() == nil {
 				t.Fatal("expected invalid configuration")
 			}
@@ -63,12 +71,14 @@ func TestUnknownFieldsAndMissingPrompt(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+
 	for _, bad := range []string{"unknown_field: true\n" + string(base), strings.Replace(string(base), "backend: mock", "backend: mock\n  surprise: true", 1), strings.Replace(string(base), "../prompts/router.txt", "missing.txt", 1)} {
 		p := filepath.Join(t.TempDir(), "bad.yaml")
 		if err := os.WriteFile(p, []byte(bad), 0600); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := Load(p); err == nil {
+
+		if _, err := config.Load(p); err == nil {
 			t.Fatal("expected startup failure")
 		}
 	}
@@ -91,7 +101,7 @@ func TestURLTrustBounds(t *testing.T) {
 		{"file:///secret", true, false, false},
 	} {
 		t.Run(tt.url, func(t *testing.T) {
-			if got := URL(tt.url, tt.dev, tt.grpc) == nil; got != tt.ok {
+			if got := config.URL(tt.url, tt.dev, tt.grpc) == nil; got != tt.ok {
 				t.Fatalf("valid=%v want %v", got, tt.ok)
 			}
 		})

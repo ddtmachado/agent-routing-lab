@@ -25,11 +25,12 @@ var answers = map[string]string{
 }
 
 // Handler constructs an actual ADK executor behind the official A2A handler.
-func Handler(role string) (a2asrv.RequestHandler, error) {
+func Handler(role string) (a2asrv.RequestHandler, error) { //nolint:ireturn // The SDK exposes its handler only through this interface.
 	answer, ok := answers[role]
 	if !ok {
 		return nil, fmt.Errorf("unknown sample role %q", role)
 	}
+
 	a, err := agent.New(agent.Config{Name: role, Description: "Curated offline " + role,
 		Run: func(ctx agent.InvocationContext) iter.Seq2[*session.Event, error] {
 			return func(yield func(*session.Event, error) bool) {
@@ -37,6 +38,7 @@ func Handler(role string) (a2asrv.RequestHandler, error) {
 					yield(nil, err)
 					return
 				}
+
 				yield(&session.Event{LLMResponse: model.LLMResponse{
 					Content: genai.NewContentFromText(answer, genai.RoleModel),
 				}}, nil)
@@ -50,9 +52,11 @@ func Handler(role string) (a2asrv.RequestHandler, error) {
 		RunnerProvider: func(_ context.Context, _ *a2asrv.ExecutorContext, p *plugin.Plugin) (adka2a.RunnerConfig, adka2a.Runner, error) {
 			s := session.InMemoryService()
 			r, err := runner.New(runner.Config{AppName: role, Agent: a, SessionService: s, AutoCreateSession: true, PluginConfig: runner.PluginConfig{Plugins: []*plugin.Plugin{p}}})
+
 			return adka2a.RunnerConfig{AppName: role, Agent: a, SessionService: s}, singleRun{r}, err
 		},
 	})
+
 	return a2asrv.NewHandler(executor), nil
 }
 
@@ -72,6 +76,7 @@ func Card(role, jsonURL, grpcTarget string) *a2a.AgentCard {
 	if grpcTarget != "" {
 		c.SupportedInterfaces = append(c.SupportedInterfaces, a2a.NewAgentInterface(grpcTarget, a2a.TransportProtocolGRPC))
 	}
+
 	return c
 }
 
@@ -80,5 +85,6 @@ func Mux(h a2asrv.RequestHandler, c *a2a.AgentCard) *http.ServeMux {
 	m := http.NewServeMux()
 	m.Handle(a2asrv.WellKnownAgentCardPath, a2asrv.NewStaticAgentCardHandler(c))
 	m.Handle("/invoke", a2asrv.NewJSONRPCHandler(h))
+
 	return m
 }

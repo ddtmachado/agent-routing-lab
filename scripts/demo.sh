@@ -71,7 +71,7 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-mkdir -p bin logs
+mkdir -p bin
 go build -o bin/orchestrator ./cmd/orchestrator
 go build -o bin/sample-agent ./cmd/sample-agent
 
@@ -92,9 +92,7 @@ finally:
 PY
 
 start_process() {
-    local name="$1"
-    shift
-    "$@" >"logs/$name.out.log" 2>"logs/$name.err.log" &
+    "$@" &
     pids+=("$!")
 }
 
@@ -102,7 +100,7 @@ check_children() {
     local pid
     for pid in "${pids[@]}"; do
         if ! kill -0 "$pid" 2>/dev/null; then
-            echo "Child process exited; inspect logs" >&2
+            echo "Child process exited; inspect the terminal output above" >&2
             return 1
         fi
     done
@@ -124,13 +122,13 @@ wait_endpoint() {
     return 1
 }
 
-start_process go ./bin/sample-agent -role go -http 127.0.0.1:8081 -grpc 127.0.0.1:9081
-start_process architecture ./bin/sample-agent -role architecture -http 127.0.0.1:8082
-start_process general ./bin/sample-agent -role general -http 127.0.0.1:8083
+start_process ./bin/sample-agent -role go -http 127.0.0.1:8081 -grpc 127.0.0.1:9081
+start_process ./bin/sample-agent -role architecture -http 127.0.0.1:8082
+start_process ./bin/sample-agent -role general -http 127.0.0.1:8083
 for port in 8081 8082 8083; do
     wait_endpoint "http://127.0.0.1:$port/.well-known/agent-card.json"
 done
-start_process orchestrator ./bin/orchestrator -config "$config"
+start_process ./bin/orchestrator -config "$config"
 wait_endpoint http://127.0.0.1:8080/healthz
 
 if "$smoke"; then
@@ -165,7 +163,7 @@ for message, agent, transport, reason in cases:
 PY
     check_children
 else
-    echo "Four processes ready at http://127.0.0.1:8080. Ctrl+C stops them; logs are in ./logs."
+    echo "Four processes ready at http://127.0.0.1:8080. Ctrl+C stops them; logs stream to this terminal."
     while true; do
         check_children
         sleep 1
