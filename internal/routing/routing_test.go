@@ -15,7 +15,6 @@ import (
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/policy"
 	"github.com/ddtmachado/agent-routing-lab/internal/config"
-	"github.com/ddtmachado/agent-routing-lab/internal/fault"
 	"github.com/ddtmachado/agent-routing-lab/internal/routing"
 )
 
@@ -57,6 +56,10 @@ func TestPolicyContractAndFallback(t *testing.T) {
 				t.Fatalf("error=%v", err)
 			}
 
+			if tt.bad && !errors.Is(err, routing.ErrClassifierContract) {
+				t.Fatalf("expected classifier contract error: %v", err)
+			}
+
 			if id != tt.want || m.FallbackReason != tt.reason {
 				t.Fatalf("id=%s reason=%s", id, m.FallbackReason)
 			}
@@ -64,11 +67,11 @@ func TestPolicyContractAndFallback(t *testing.T) {
 	}
 }
 
-type testCredential struct{ fail bool }
+type testCredential struct{ err error }
 
 func (c testCredential) GetToken(context.Context, policy.TokenRequestOptions) (azcore.AccessToken, error) {
-	if c.fail {
-		return azcore.AccessToken{}, errors.New("auth unavailable")
+	if c.err != nil {
+		return azcore.AccessToken{}, c.err
 	}
 
 	return azcore.AccessToken{Token: "test-only", ExpiresOn: time.Now().Add(time.Hour)}, nil
@@ -79,16 +82,16 @@ func TestAzureWireContract(t *testing.T) {
 	for _, tt := range []struct {
 		name, body string
 		status     int
-		wantErr    bool
+		wantErr    error
 	}{
-		{"choice", `{"model":"microsoft-decision-1.1","answers":{"route":{"type":"choice","choice":"go","confidence":0.9,"probabilities":{"go":0.9,"architecture":0.05,"general":0.025,"out_of_scope":0.025}}}}`, 200, false},
-		{"missing", `{"answers":{}}`, 200, true},
-		{"null score", `{"model":"test","answers":{"route":{"type":"choice","choice":"go","probabilities":{"go":1,"architecture":null,"general":0,"out_of_scope":0}}}}`, 200, true},
-		{"malformed", `{`, 200, true},
-		{"wrong type", `{"model":"test","answers":{"route":{"type":"noul"}}}`, 200, true},
-		{"unknown", `{"model":"test","answers":{"route":{"type":"choice","choice":"invented","probabilities":{"invented":1}}}}`, 200, true},
-		{"auth HTTP", `{}`, 401, true},
-		{"upstream HTTP", `{}`, 503, true},
+		{"choice", `{"model":"microsoft-decision-1.1","answers":{"route":{"type":"choice","choice":"go","confidence":0.9,"probabilities":{"go":0.9,"architecture":0.05,"general":0.025,"out_of_scope":0.025}}}}`, 200, nil},
+		{"missing", `{"answers":{}}`, 200, routing.ErrClassifierContract},
+		{"null score", `{"model":"test","answers":{"route":{"type":"choice","choice":"go","probabilities":{"go":1,"architecture":null,"general":0,"out_of_scope":0}}}}`, 200, routing.ErrClassifierContract},
+		{"malformed", `{`, 200, routing.ErrClassifierContract},
+		{"wrong type", `{"model":"test","answers":{"route":{"type":"noul"}}}`, 200, routing.ErrClassifierContract},
+		{"unknown", `{"model":"test","answers":{"route":{"type":"choice","choice":"invented","probabilities":{"invented":1}}}}`, 200, routing.ErrClassifierContract},
+		{"auth HTTP", `{}`, 401, routing.ErrClassifierUnavailable},
+		{"upstream HTTP", `{}`, 503, routing.ErrClassifierUnavailable},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			calls := 0
@@ -130,8 +133,15 @@ func TestAzureWireContract(t *testing.T) {
 				_, _, err = p.Select(d)
 			}
 
-			if (err != nil) != tt.wantErr {
-				t.Fatalf("error=%v", err)
+			if !errors.Is(err, tt.wantErr) {
+				t.Fatalf("error=%v want %v", err, tt.wantErr)
+			}
+
+			if tt.name == "malformed" {
+				var syntaxErr *json.SyntaxError
+				if !errors.As(err, &syntaxErr) {
+					t.Fatalf("lost JSON syntax cause: %v", err)
+				}
 			}
 
 			if calls != 1 {
@@ -142,11 +152,11 @@ func TestAzureWireContract(t *testing.T) {
 }
 
 func TestAzureAuthenticationDoesNotCallInference(t *testing.T) {
-	a := &routing.Azure{Credential: testCredential{fail: true}}
+	cause := errors.New("auth unavailable")
+	a := &routing.Azure{Credential: testCredential{err: cause}}
 	_, err := a.Classify(context.Background(), "Go errors")
 
-	var f *fault.Error
-	if !errors.As(err, &f) || f.Code != "classifier_auth" {
+	if !errors.Is(err, routing.ErrClassifierAuth) || !errors.Is(err, cause) {
 		t.Fatalf("error=%v", err)
 	}
 }

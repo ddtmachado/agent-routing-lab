@@ -20,7 +20,6 @@ import (
 	"github.com/a2aproject/a2a-go/v2/a2aclient"
 	a2agrpc "github.com/a2aproject/a2a-go/v2/a2agrpc/v1"
 	"github.com/ddtmachado/agent-routing-lab/internal/config"
-	"github.com/ddtmachado/agent-routing-lab/internal/fault"
 	"github.com/ddtmachado/agent-routing-lab/internal/requestlog"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
@@ -28,6 +27,39 @@ import (
 )
 
 const maxResponse = 1 << 20
+
+var (
+	// ErrDiscoveryFailed indicates that an Agent Card could not be retrieved.
+	ErrDiscoveryFailed = errors.New("agent discovery failed")
+	// ErrInvalidAgentCard indicates an invalid or incompatible Agent Card.
+	ErrInvalidAgentCard = errors.New("invalid agent card")
+	// ErrUnsupportedBinding indicates that no compatible binding is available.
+	ErrUnsupportedBinding = errors.New("unsupported binding")
+	// ErrUnsupportedAgentAuth indicates unsupported authentication requirements.
+	ErrUnsupportedAgentAuth = errors.New("unsupported agent authentication")
+	// ErrUnsupportedExtension indicates an unsupported required extension.
+	ErrUnsupportedExtension = errors.New("unsupported extension")
+	// ErrUntrustedDestination indicates a destination outside the configured policy.
+	ErrUntrustedDestination = errors.New("untrusted destination")
+	// ErrAgentExecution indicates a failed send or poll with no execution retry.
+	ErrAgentExecution = errors.New("agent execution failed")
+	// ErrAgentContract indicates an invalid agent response or task state.
+	ErrAgentContract = errors.New("agent contract violated")
+	// ErrAgentFailed indicates a failed remote task.
+	ErrAgentFailed = errors.New("agent task failed")
+	// ErrAgentCanceled indicates a canceled remote task.
+	ErrAgentCanceled = errors.New("agent task canceled")
+	// ErrAgentRejected indicates a rejected remote task.
+	ErrAgentRejected = errors.New("agent task rejected")
+	// ErrAgentInputRequired indicates a remote task requiring more input.
+	ErrAgentInputRequired = errors.New("agent input required")
+	// ErrAgentAuthRequired indicates a remote task requiring authentication.
+	ErrAgentAuthRequired = errors.New("agent authentication required")
+	// ErrTaskIncomplete indicates that the polling budget was exhausted.
+	ErrTaskIncomplete = errors.New("task incomplete")
+	// ErrUnsupportedOutput indicates an invalid or unsupported final answer.
+	ErrUnsupportedOutput = errors.New("unsupported output")
+)
 
 // TaskClient is the execution subset required for bounded task handling.
 type TaskClient interface {
@@ -80,7 +112,7 @@ func (r *Registry) add(ctx context.Context, ac config.Agent, dev bool) error {
 
 	res, err := hc.Do(req)
 	if err != nil {
-		return fault.New("discovery_failed", err)
+		return fmt.Errorf("%w: %w", ErrDiscoveryFailed, err)
 	}
 	defer func() {
 		if err := res.Body.Close(); err != nil {
@@ -89,18 +121,18 @@ func (r *Registry) add(ctx context.Context, ac config.Agent, dev bool) error {
 	}()
 
 	if res.StatusCode != 200 {
-		return fault.New("discovery_failed", fmt.Errorf("card HTTP status %d", res.StatusCode))
+		return fmt.Errorf("%w: card HTTP status %d", ErrDiscoveryFailed, res.StatusCode)
 	}
 
 	var card a2a.AgentCard
 
 	cardData, err := io.ReadAll(res.Body)
 	if err != nil {
-		return fault.New("discovery_failed", err)
+		return fmt.Errorf("%w: %w", ErrDiscoveryFailed, err)
 	}
 
 	if err := json.Unmarshal(cardData, &card); err != nil {
-		return fault.New("invalid_agent_card", err)
+		return fmt.Errorf("%w: %w", ErrInvalidAgentCard, err)
 	}
 
 	iface, err := Select(&card, ac, dev)
@@ -132,7 +164,7 @@ func (r *Registry) add(ctx context.Context, ac config.Agent, dev bool) error {
 	// Give the factory just one validated interface, not a failover candidate list.
 	client, err := a2aclient.NewFromEndpoints(ctx, []*a2a.AgentInterface{&chosen}, options...)
 	if err != nil {
-		return fault.New("unsupported_binding", err)
+		return fmt.Errorf("%w: %w", ErrUnsupportedBinding, err)
 	}
 
 	r.clients = append(r.clients, client)
@@ -144,26 +176,26 @@ func (r *Registry) add(ctx context.Context, ac config.Agent, dev bool) error {
 // Select prefers advertised compatible gRPC, never a failed execution fallback.
 func Select(card *a2a.AgentCard, ac config.Agent, dev bool) (*a2a.AgentInterface, error) {
 	if card.Name == "" || len(card.SupportedInterfaces) == 0 || len(card.SupportedInterfaces) > 8 || !slices.Contains(card.DefaultInputModes, "text/plain") || !slices.Contains(card.DefaultOutputModes, "text/plain") {
-		return nil, fault.New("invalid_agent_card", nil)
+		return nil, ErrInvalidAgentCard
 	}
 
 	if !authSupported(card.SecurityRequirements, card.SecuritySchemes, ac.BearerEnv != "") {
-		return nil, fault.New("unsupported_agent_auth", nil)
+		return nil, ErrUnsupportedAgentAuth
 	}
 
 	for _, s := range card.Skills {
 		if !authSupported(s.SecurityRequirements, card.SecuritySchemes, ac.BearerEnv != "") {
-			return nil, fault.New("unsupported_agent_auth", nil)
+			return nil, ErrUnsupportedAgentAuth
 		}
 
 		if (len(s.InputModes) > 0 && !slices.Contains(s.InputModes, "text/plain")) || (len(s.OutputModes) > 0 && !slices.Contains(s.OutputModes, "text/plain")) {
-			return nil, fault.New("invalid_agent_card", nil)
+			return nil, ErrInvalidAgentCard
 		}
 	}
 
 	for _, ext := range card.Capabilities.Extensions {
 		if ext.Required {
-			return nil, fault.New("unsupported_extension", nil)
+			return nil, ErrUnsupportedExtension
 		}
 	}
 
@@ -171,11 +203,11 @@ func Select(card *a2a.AgentCard, ac config.Agent, dev bool) (*a2a.AgentInterface
 
 	for _, i := range card.SupportedInterfaces {
 		if i == nil || !slices.Contains(ac.Destinations, i.URL) {
-			return nil, fault.New("untrusted_destination", nil)
+			return nil, ErrUntrustedDestination
 		}
 
 		if err := config.URL(i.URL, dev, true); err != nil {
-			return nil, fault.New("untrusted_destination", err)
+			return nil, fmt.Errorf("%w: %w", ErrUntrustedDestination, err)
 		}
 
 		if i.ProtocolVersion != a2a.Version {
@@ -194,7 +226,7 @@ func Select(card *a2a.AgentCard, ac config.Agent, dev bool) (*a2a.AgentInterface
 	}
 
 	if selected == nil {
-		return nil, fault.New("unsupported_binding", nil)
+		return nil, ErrUnsupportedBinding
 	}
 
 	return selected, nil
@@ -238,7 +270,7 @@ func (r *Remote) Invoke(ctx context.Context, text string) (string, error) {
 			return "", ctx.Err()
 		}
 
-		return "", fault.New("agent_execution", err)
+		return "", fmt.Errorf("%w: %w", ErrAgentExecution, err)
 	}
 
 	if err := ctx.Err(); err != nil {
@@ -255,28 +287,36 @@ func (r *Remote) Invoke(ctx context.Context, text string) (string, error) {
 
 	task, ok := res.(*a2a.Task)
 	if !ok || task == nil || task.ID == "" {
-		return "", fault.New("agent_contract", nil)
+		return "", ErrAgentContract
 	}
 
 	id := task.ID
 	for polls := 0; ; polls++ {
 		if task == nil || task.ID != id {
-			return "", fault.New("agent_contract", nil)
+			return "", ErrAgentContract
 		}
 
 		switch task.Status.State {
 		case a2a.TaskStateCompleted:
 			return taskText(task)
-		case a2a.TaskStateFailed, a2a.TaskStateCanceled, a2a.TaskStateRejected, a2a.TaskStateInputRequired, a2a.TaskStateAuthRequired:
-			return "", fault.New("agent_"+strings.ToLower(strings.TrimPrefix(string(task.Status.State), "TASK_STATE_")), nil)
+		case a2a.TaskStateFailed:
+			return "", ErrAgentFailed
+		case a2a.TaskStateCanceled:
+			return "", ErrAgentCanceled
+		case a2a.TaskStateRejected:
+			return "", ErrAgentRejected
+		case a2a.TaskStateInputRequired:
+			return "", ErrAgentInputRequired
+		case a2a.TaskStateAuthRequired:
+			return "", ErrAgentAuthRequired
 		case a2a.TaskStateSubmitted, a2a.TaskStateWorking:
 		default:
-			return "", fault.New("agent_contract", nil)
+			return "", ErrAgentContract
 		}
 
 		if polls >= r.Config.MaxPolls {
 			r.cancel(ctx, id)
-			return "", fault.New("task_incomplete", nil)
+			return "", ErrTaskIncomplete
 		}
 
 		select {
@@ -294,7 +334,7 @@ func (r *Remote) Invoke(ctx context.Context, text string) (string, error) {
 				return "", ctx.Err()
 			}
 
-			return "", fault.New("agent_execution", err)
+			return "", fmt.Errorf("%w: %w", ErrAgentExecution, err)
 		}
 	}
 }
@@ -310,7 +350,7 @@ func (r *Remote) cancel(parent context.Context, id a2a.TaskID) {
 
 func messageText(m *a2a.Message) (string, error) {
 	if m == nil || m.Role != a2a.MessageRoleAgent {
-		return "", fault.New("unsupported_output", nil)
+		return "", ErrUnsupportedOutput
 	}
 
 	return partsText(m.Parts)
@@ -320,7 +360,7 @@ func taskText(t *a2a.Task) (string, error) {
 
 	for _, a := range t.Artifacts {
 		if a == nil {
-			return "", fault.New("unsupported_output", nil)
+			return "", ErrUnsupportedOutput
 		}
 
 		parts = append(parts, a.Parts...)
@@ -337,19 +377,19 @@ func partsText(parts a2a.ContentParts) (string, error) {
 
 	for _, p := range parts {
 		if p == nil {
-			return "", fault.New("unsupported_output", nil)
+			return "", ErrUnsupportedOutput
 		}
 
 		text, ok := p.Content.(a2a.Text)
 		if !ok || (p.MediaType != "" && p.MediaType != "text/plain") || b.Len()+len(text) > maxResponse {
-			return "", fault.New("unsupported_output", nil)
+			return "", ErrUnsupportedOutput
 		}
 
 		b.WriteString(string(text))
 	}
 
 	if strings.TrimSpace(b.String()) == "" {
-		return "", fault.New("unsupported_output", nil)
+		return "", ErrUnsupportedOutput
 	}
 
 	return b.String(), nil
