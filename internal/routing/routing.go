@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -16,8 +17,16 @@ import (
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/policy"
 	"github.com/Azure/azure-sdk-for-go/sdk/azidentity"
 	"github.com/ddtmachado/agent-routing-lab/internal/config"
-	"github.com/ddtmachado/agent-routing-lab/internal/fault"
 	"github.com/ddtmachado/agent-routing-lab/internal/requestlog"
+)
+
+var (
+	// ErrClassifierContract indicates invalid classifier output or configuration.
+	ErrClassifierContract = errors.New("classifier contract violated")
+	// ErrClassifierAuth indicates a failure to obtain classifier credentials.
+	ErrClassifierAuth = errors.New("classifier authentication failed")
+	// ErrClassifierUnavailable indicates a failed classifier request.
+	ErrClassifierUnavailable = errors.New("classifier unavailable")
 )
 
 // Decision is actual backend output, before application fallback policy.
@@ -61,29 +70,29 @@ func NewPolicy(c config.Config) Policy {
 func (p Policy) Select(d Decision) (string, Metadata, error) {
 	m := Metadata{Backend: p.Backend, Decision: d}
 	if _, ok := p.Criteria[d.Label]; !ok {
-		return "", m, fault.New("classifier_contract", fmt.Errorf("unknown label"))
+		return "", m, fmt.Errorf("%w: unknown label", ErrClassifierContract)
 	}
 
 	if len(d.Probabilities) != len(p.Criteria) {
-		return "", m, fault.New("classifier_contract", fmt.Errorf("incomplete probabilities"))
+		return "", m, fmt.Errorf("%w: incomplete probabilities", ErrClassifierContract)
 	}
 
 	sum := 0.0
 
 	for label, v := range d.Probabilities {
 		if _, ok := p.Criteria[label]; !ok || !probability(v) {
-			return "", m, fault.New("classifier_contract", fmt.Errorf("invalid probability"))
+			return "", m, fmt.Errorf("%w: invalid probability", ErrClassifierContract)
 		}
 
 		if v > d.Probabilities[d.Label]+1e-9 {
-			return "", m, fault.New("classifier_contract", fmt.Errorf("choice is not a maximum"))
+			return "", m, fmt.Errorf("%w: choice is not a maximum", ErrClassifierContract)
 		}
 
 		sum += v
 	}
 
 	if math.Abs(sum-1) > 0.02 || (d.Confidence != nil && !probability(*d.Confidence)) {
-		return "", m, fault.New("classifier_contract", fmt.Errorf("invalid probability total or confidence"))
+		return "", m, fmt.Errorf("%w: invalid probability total or confidence", ErrClassifierContract)
 	}
 
 	if d.Label == "out_of_scope" {
@@ -122,7 +131,7 @@ func (m Mock) Classify(ctx context.Context, text string) (Decision, error) {
 	}
 
 	if _, ok := m.Criteria[label]; !ok {
-		return Decision{}, fault.New("classifier_contract", fmt.Errorf("mock requires go and architecture roles"))
+		return Decision{}, fmt.Errorf("%w: mock requires go and architecture roles", ErrClassifierContract)
 	}
 
 	d := Decision{Label: label, Model: "deterministic-keywords-v1", Probabilities: map[string]float64{}}
@@ -182,7 +191,7 @@ func (a *Azure) Classify(ctx context.Context, text string) (Decision, error) {
 
 	token, err := a.Credential.GetToken(ctx, policy.TokenRequestOptions{Scopes: []string{"https://cognitiveservices.azure.com/.default"}})
 	if err != nil {
-		return Decision{}, fault.New("classifier_auth", err)
+		return Decision{}, fmt.Errorf("%w: %w", ErrClassifierAuth, err)
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, a.Endpoint+"/providers/microsoft/v1/systemone", bytes.NewReader(b))
@@ -195,7 +204,7 @@ func (a *Azure) Classify(ctx context.Context, text string) (Decision, error) {
 
 	res, err := a.Client.Do(req)
 	if err != nil {
-		return Decision{}, fault.New("classifier_unavailable", err)
+		return Decision{}, fmt.Errorf("%w: %w", ErrClassifierUnavailable, err)
 	}
 
 	defer func() {
@@ -205,7 +214,7 @@ func (a *Azure) Classify(ctx context.Context, text string) (Decision, error) {
 	}()
 
 	if res.StatusCode != http.StatusOK {
-		return Decision{}, fault.New("classifier_unavailable", fmt.Errorf("Decision HTTP status %d", res.StatusCode))
+		return Decision{}, fmt.Errorf("%w: Decision HTTP status %d", ErrClassifierUnavailable, res.StatusCode)
 	}
 
 	var wire struct {
@@ -220,22 +229,22 @@ func (a *Azure) Classify(ctx context.Context, text string) (Decision, error) {
 
 	data, err := io.ReadAll(io.LimitReader(res.Body, 65537))
 	if err != nil || len(data) > 65536 {
-		return Decision{}, fault.New("classifier_contract", fmt.Errorf("Decision response exceeds bound or cannot be read"))
+		return Decision{}, fmt.Errorf("%w: Decision response exceeds bound or cannot be read", ErrClassifierContract)
 	}
 
 	if err := json.Unmarshal(data, &wire); err != nil {
-		return Decision{}, fault.New("classifier_contract", err)
+		return Decision{}, fmt.Errorf("%w: %w", ErrClassifierContract, err)
 	}
 
 	answer, ok := wire.Answers["route"]
 	if !ok || answer.Type != "choice" || wire.Model == "" {
-		return Decision{}, fault.New("classifier_contract", fmt.Errorf("missing choice answer/model"))
+		return Decision{}, fmt.Errorf("%w: missing choice answer/model", ErrClassifierContract)
 	}
 
 	probabilities := make(map[string]float64, len(answer.Probabilities))
 	for label, value := range answer.Probabilities {
 		if value == nil {
-			return Decision{}, fault.New("classifier_contract", fmt.Errorf("null probability"))
+			return Decision{}, fmt.Errorf("%w: null probability", ErrClassifierContract)
 		}
 
 		probabilities[label] = *value

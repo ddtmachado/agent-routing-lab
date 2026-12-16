@@ -195,6 +195,11 @@ to stdout at info level and above. Structured logs contain generated
 request IDs, selected role/binding, phase durations and safe error codes, never
 request bodies, routing prompts or secrets. Full OpenTelemetry is deferred.
 
+Routing and delegation expose package-owned sentinel errors for `errors.Is`.
+Wrapped underlying causes remain available to `errors.Is` and `errors.As`.
+The REST boundary maps known errors to stable public codes and HTTP statuses;
+unknown errors return `internal_error` (500), never underlying error details.
+
 ## Azure Microsoft Decision (explicit opt-in)
 
 Follow the current [official Microsoft Decision documentation](https://learn.microsoft.com/en-us/azure/foundry/foundry-models/how-to/use-foundry-models-microsoft-decision).

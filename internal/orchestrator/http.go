@@ -15,7 +15,6 @@ import (
 
 	"github.com/ddtmachado/agent-routing-lab/internal/config"
 	"github.com/ddtmachado/agent-routing-lab/internal/delegation"
-	"github.com/ddtmachado/agent-routing-lab/internal/fault"
 	"github.com/ddtmachado/agent-routing-lab/internal/requestlog"
 	"github.com/ddtmachado/agent-routing-lab/internal/routing"
 	"github.com/google/uuid"
@@ -122,20 +121,7 @@ func (s *Service) messages(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err != nil {
-		code, status := "internal_error", 500
-
-		var f *fault.Error
-		switch {
-		case errors.Is(err, context.DeadlineExceeded), ctx.Err() == context.DeadlineExceeded:
-			code, status = "deadline_exceeded", 504
-		case errors.Is(err, context.Canceled), ctx.Err() == context.Canceled:
-			code, status = "request_canceled", 408
-		case errors.As(err, &f):
-			code, status = f.Code, 502
-			if code == "task_incomplete" {
-				status = 504
-			}
-		}
+		code, status := httpError(errors.Join(err, ctx.Err()))
 
 		logger.Warn().Str("code", code).Msg("request failed")
 		writeError(w, id, code, status)
@@ -146,6 +132,41 @@ func (s *Service) messages(w http.ResponseWriter, r *http.Request) {
 	if err := json.NewEncoder(w).Encode(result); err != nil {
 		logger.Warn().Str("code", "client_write").Msg("response write failed")
 	}
+}
+
+func httpError(err error) (string, int) {
+	for _, mapping := range []struct {
+		err    error
+		code   string
+		status int
+	}{
+		{context.DeadlineExceeded, "deadline_exceeded", http.StatusGatewayTimeout},
+		{context.Canceled, "request_canceled", http.StatusRequestTimeout},
+		{routing.ErrClassifierContract, "classifier_contract", http.StatusBadGateway},
+		{routing.ErrClassifierAuth, "classifier_auth", http.StatusBadGateway},
+		{routing.ErrClassifierUnavailable, "classifier_unavailable", http.StatusBadGateway},
+		{delegation.ErrDiscoveryFailed, "discovery_failed", http.StatusBadGateway},
+		{delegation.ErrInvalidAgentCard, "invalid_agent_card", http.StatusBadGateway},
+		{delegation.ErrUnsupportedBinding, "unsupported_binding", http.StatusBadGateway},
+		{delegation.ErrUnsupportedAgentAuth, "unsupported_agent_auth", http.StatusBadGateway},
+		{delegation.ErrUnsupportedExtension, "unsupported_extension", http.StatusBadGateway},
+		{delegation.ErrUntrustedDestination, "untrusted_destination", http.StatusBadGateway},
+		{delegation.ErrAgentExecution, "agent_execution", http.StatusBadGateway},
+		{delegation.ErrAgentContract, "agent_contract", http.StatusBadGateway},
+		{delegation.ErrAgentFailed, "agent_failed", http.StatusBadGateway},
+		{delegation.ErrAgentCanceled, "agent_canceled", http.StatusBadGateway},
+		{delegation.ErrAgentRejected, "agent_rejected", http.StatusBadGateway},
+		{delegation.ErrAgentInputRequired, "agent_input_required", http.StatusBadGateway},
+		{delegation.ErrAgentAuthRequired, "agent_auth_required", http.StatusBadGateway},
+		{delegation.ErrTaskIncomplete, "task_incomplete", http.StatusGatewayTimeout},
+		{delegation.ErrUnsupportedOutput, "unsupported_output", http.StatusBadGateway},
+	} {
+		if errors.Is(err, mapping.err) {
+			return mapping.code, mapping.status
+		}
+	}
+
+	return "internal_error", http.StatusInternalServerError
 }
 
 type publicError struct {
@@ -189,7 +210,7 @@ func (s *Service) run(ctx context.Context, id, text string) (Response, error) {
 
 				remote, ok := s.Registry.Agents[target]
 				if !ok {
-					yield(nil, fault.New("classifier_contract", nil))
+					yield(nil, routing.ErrClassifierContract)
 					return
 				}
 
@@ -228,7 +249,7 @@ func (s *Service) run(ctx context.Context, id, text string) (Response, error) {
 	}
 
 	if !final || result.Answer == "" {
-		return result, fault.New("agent_contract", nil)
+		return result, delegation.ErrAgentContract
 	}
 
 	return result, nil

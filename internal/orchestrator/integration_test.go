@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -21,7 +22,6 @@ import (
 	"github.com/ddtmachado/agent-routing-lab/internal/config"
 	"github.com/ddtmachado/agent-routing-lab/internal/delegation"
 	"github.com/ddtmachado/agent-routing-lab/internal/demo"
-	"github.com/ddtmachado/agent-routing-lab/internal/fault"
 	"github.com/ddtmachado/agent-routing-lab/internal/orchestrator"
 	"github.com/ddtmachado/agent-routing-lab/internal/routing"
 	"github.com/rs/zerolog"
@@ -221,7 +221,7 @@ func TestRequestLogsKeepCorrelationAndExcludeSensitiveData(t *testing.T) {
 	}{
 		{"success", routing.Mock{Criteria: p.Criteria}, http.StatusOK, ""},
 		{"failure", classifierFunc(func(context.Context, string) (routing.Decision, error) {
-			return routing.Decision{}, fault.New("classifier_contract", errors.New("DO_NOT_LOG upstream body"))
+			return routing.Decision{}, fmt.Errorf("%w: DO_NOT_LOG upstream body", routing.ErrClassifierContract)
 		}), http.StatusBadGateway, "classifier_contract"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -241,6 +241,10 @@ func TestRequestLogsKeepCorrelationAndExcludeSensitiveData(t *testing.T) {
 
 			if strings.Contains(output.String(), "DO_NOT_LOG") {
 				t.Fatal("sensitive content appeared in logs")
+			}
+
+			if strings.Contains(w.Body.String(), "DO_NOT_LOG") {
+				t.Fatal("sensitive content appeared in response")
 			}
 
 			events := make(map[string]bool)
@@ -368,7 +372,7 @@ func TestPolicyNeverDispatchesOnClassifierErrorsAndFallbackNeverRecurses(t *test
 		{"low confidence", low, nil, false, 1, 200},
 		{"fallback failure", d, nil, true, 1, 502},
 		{"malformed", routing.Decision{Label: "invented"}, nil, false, 0, 502},
-		{"infrastructure", routing.Decision{}, fault.New("classifier_unavailable", errors.New("secret body")), false, 0, 502},
+		{"infrastructure", routing.Decision{}, fmt.Errorf("%w: secret body", routing.ErrClassifierUnavailable), false, 0, 502},
 		{"deadline", routing.Decision{}, context.DeadlineExceeded, false, 0, 504},
 	} {
 		t.Run(tt.name, func(t *testing.T) {

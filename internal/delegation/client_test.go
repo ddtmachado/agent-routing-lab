@@ -3,6 +3,8 @@ package delegation_test
 import (
 	"context"
 	"errors"
+	"fmt"
+	"net/url"
 	"testing"
 	"time"
 
@@ -10,7 +12,6 @@ import (
 	"github.com/ddtmachado/agent-routing-lab/internal/config"
 	"github.com/ddtmachado/agent-routing-lab/internal/delegation"
 	"github.com/ddtmachado/agent-routing-lab/internal/demo"
-	"github.com/ddtmachado/agent-routing-lab/internal/fault"
 )
 
 type fakeClient struct {
@@ -42,21 +43,22 @@ func TestTaskLifecycleAndNormalization(t *testing.T) {
 		initial        a2a.SendMessageResult
 		next           *a2a.Task
 		sendErr        error
-		want, code     string
+		want           string
+		wantErr        error
 		polls, cancels int
 	}{
-		{"direct", a2a.NewMessage(a2a.MessageRoleAgent, a2a.NewTextPart("answer")), nil, nil, "answer", "", 0, 0},
-		{"complete", task(a2a.TaskStateCompleted), nil, nil, "first second", "", 0, 0},
-		{"poll complete", task(a2a.TaskStateWorking), task(a2a.TaskStateCompleted), nil, "first second", "", 1, 0},
-		{"failed", task(a2a.TaskStateFailed), nil, nil, "", "agent_failed", 0, 0},
-		{"canceled", task(a2a.TaskStateCanceled), nil, nil, "", "agent_canceled", 0, 0},
-		{"rejected", task(a2a.TaskStateRejected), nil, nil, "", "agent_rejected", 0, 0},
-		{"input", task(a2a.TaskStateInputRequired), nil, nil, "", "agent_input_required", 0, 0},
-		{"auth", task(a2a.TaskStateAuthRequired), nil, nil, "", "agent_auth_required", 0, 0},
-		{"unknown", task(a2a.TaskState("future")), nil, nil, "", "agent_contract", 0, 0},
-		{"limit", task(a2a.TaskStateWorking), task(a2a.TaskStateWorking), nil, "", "task_incomplete", 2, 1},
-		{"ambiguous send", nil, nil, errors.New("lost after dispatch"), "", "agent_execution", 0, 0},
-		{"nontext", a2a.NewMessage(a2a.MessageRoleAgent, a2a.NewDataPart(map[string]string{"x": "y"})), nil, nil, "", "unsupported_output", 0, 0},
+		{"direct", a2a.NewMessage(a2a.MessageRoleAgent, a2a.NewTextPart("answer")), nil, nil, "answer", nil, 0, 0},
+		{"complete", task(a2a.TaskStateCompleted), nil, nil, "first second", nil, 0, 0},
+		{"poll complete", task(a2a.TaskStateWorking), task(a2a.TaskStateCompleted), nil, "first second", nil, 1, 0},
+		{"failed", task(a2a.TaskStateFailed), nil, nil, "", delegation.ErrAgentFailed, 0, 0},
+		{"canceled", task(a2a.TaskStateCanceled), nil, nil, "", delegation.ErrAgentCanceled, 0, 0},
+		{"rejected", task(a2a.TaskStateRejected), nil, nil, "", delegation.ErrAgentRejected, 0, 0},
+		{"input", task(a2a.TaskStateInputRequired), nil, nil, "", delegation.ErrAgentInputRequired, 0, 0},
+		{"auth", task(a2a.TaskStateAuthRequired), nil, nil, "", delegation.ErrAgentAuthRequired, 0, 0},
+		{"unknown", task(a2a.TaskState("future")), nil, nil, "", delegation.ErrAgentContract, 0, 0},
+		{"limit", task(a2a.TaskStateWorking), task(a2a.TaskStateWorking), nil, "", delegation.ErrTaskIncomplete, 2, 1},
+		{"ambiguous send", nil, nil, errors.New("lost after dispatch"), "", delegation.ErrAgentExecution, 0, 0},
+		{"nontext", a2a.NewMessage(a2a.MessageRoleAgent, a2a.NewDataPart(map[string]string{"x": "y"})), nil, nil, "", delegation.ErrUnsupportedOutput, 0, 0},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -64,19 +66,32 @@ func TestTaskLifecycleAndNormalization(t *testing.T) {
 			r := &delegation.Remote{Client: f, Config: config.Agent{Timeout: time.Second, PollInterval: time.Millisecond, MaxPolls: 2}}
 
 			text, err := r.Invoke(context.Background(), "request")
-			if tt.code != "" {
-				var e *fault.Error
-				if !errors.As(err, &e) || e.Code != tt.code {
-					t.Fatalf("error=%v want %s", err, tt.code)
-				}
-			} else if err != nil {
-				t.Fatal(err)
+			if !errors.Is(err, tt.wantErr) {
+				t.Fatalf("error=%v want %v", err, tt.wantErr)
+			}
+
+			if tt.sendErr != nil && !errors.Is(err, tt.sendErr) {
+				t.Fatalf("lost send cause: %v", err)
 			}
 
 			if text != tt.want || f.sends != 1 || f.polls != tt.polls || f.cancels != tt.cancels {
 				t.Fatalf("text=%q sends=%d polls=%d cancels=%d", text, f.sends, f.polls, f.cancels)
 			}
 		})
+	}
+}
+
+func TestExecutionErrorPreservesCause(t *testing.T) {
+	cause := &url.Error{Op: "Post", URL: "http://agent", Err: errors.New("connection lost")}
+	client := &fakeClient{sendErr: cause}
+	remote := &delegation.Remote{Client: client, Config: config.Agent{Timeout: time.Second}}
+
+	_, err := remote.Invoke(t.Context(), "request")
+	err = fmt.Errorf("invoke specialist: %w", err)
+
+	var got *url.Error
+	if !errors.Is(err, delegation.ErrAgentExecution) || !errors.As(err, &got) || got != cause {
+		t.Fatalf("classification or cause lost: %v", err)
 	}
 }
 
@@ -125,21 +140,22 @@ func TestCardValidationAndPreference(t *testing.T) {
 	ac := config.Agent{Destinations: []string{"grpc://127.0.0.1:9081", "http://127.0.0.1:8081/invoke"}}
 
 	tests := []struct {
-		name   string
-		change func(*a2a.AgentCard)
-		want   string
+		name    string
+		change  func(*a2a.AgentCard)
+		want    string
+		wantErr error
 	}{
-		{"prefer gRPC", func(*a2a.AgentCard) {}, "GRPC"},
-		{"JSON only", func(c *a2a.AgentCard) { c.SupportedInterfaces = c.SupportedInterfaces[:1] }, "JSONRPC"},
-		{"untrusted destination", func(c *a2a.AgentCard) { c.SupportedInterfaces[0].URL = "http://127.0.0.1:9999/invoke" }, ""},
+		{"prefer gRPC", func(*a2a.AgentCard) {}, "GRPC", nil},
+		{"JSON only", func(c *a2a.AgentCard) { c.SupportedInterfaces = c.SupportedInterfaces[:1] }, "JSONRPC", nil},
+		{"untrusted destination", func(c *a2a.AgentCard) { c.SupportedInterfaces[0].URL = "http://127.0.0.1:9999/invoke" }, "", delegation.ErrUntrustedDestination},
 		{"protocol", func(c *a2a.AgentCard) {
 			for _, i := range c.SupportedInterfaces {
 				i.ProtocolVersion = "0.3"
 			}
-		}, ""},
-		{"capability", func(c *a2a.AgentCard) { c.DefaultOutputModes = []string{"image/png"} }, ""},
-		{"auth", func(c *a2a.AgentCard) { c.SecurityRequirements = a2a.SecurityRequirementsOptions{{"unknown": nil}} }, ""},
-		{"extension", func(c *a2a.AgentCard) { c.Capabilities.Extensions = []a2a.AgentExtension{{Required: true}} }, ""},
+		}, "", delegation.ErrUnsupportedBinding},
+		{"capability", func(c *a2a.AgentCard) { c.DefaultOutputModes = []string{"image/png"} }, "", delegation.ErrInvalidAgentCard},
+		{"auth", func(c *a2a.AgentCard) { c.SecurityRequirements = a2a.SecurityRequirementsOptions{{"unknown": nil}} }, "", delegation.ErrUnsupportedAgentAuth},
+		{"extension", func(c *a2a.AgentCard) { c.Capabilities.Extensions = []a2a.AgentExtension{{Required: true}} }, "", delegation.ErrUnsupportedExtension},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -147,11 +163,11 @@ func TestCardValidationAndPreference(t *testing.T) {
 			tt.change(c)
 
 			got, err := delegation.Select(c, ac, true)
-			if tt.want == "" {
-				if err == nil {
-					t.Fatal("expected rejection")
-				}
+			if !errors.Is(err, tt.wantErr) {
+				t.Fatalf("error=%v want %v", err, tt.wantErr)
+			}
 
+			if tt.want == "" {
 				return
 			}
 

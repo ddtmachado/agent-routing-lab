@@ -20,3 +20,9 @@ small consumer-owned interfaces, context propagation, explicit errors, structure
 logs without bodies or secrets, gofmt, go vet, and focused table-driven tests.
 Do not silently substitute mock routing after an external service failure.
 Keep this repository private; license and publication remain undecided.
+
+Before marking any task complete or creating a commit, run `golangci-lint run`
+from the repository root with the version pinned in `.github/workflows/ci.yml`.
+Fix lint errors introduced by the changes and rerun until it passes. Tests and
+`go vet` do not replace lint validation. If lint cannot run or pre-existing
+failures remain, report the blocker instead of claiming completion or committing.
