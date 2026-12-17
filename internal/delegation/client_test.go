@@ -10,6 +10,7 @@ import (
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/ddtmachado/agent-routing-lab/internal/config"
+	"github.com/ddtmachado/agent-routing-lab/internal/contract"
 	"github.com/ddtmachado/agent-routing-lab/internal/delegation"
 	"github.com/ddtmachado/agent-routing-lab/internal/demo"
 )
@@ -34,7 +35,18 @@ func (f *fakeClient) CancelTask(context.Context, *a2a.CancelTaskRequest) (*a2a.T
 	return nil, errors.New("cancellation not acknowledged")
 }
 func task(state a2a.TaskState) *a2a.Task {
-	return &a2a.Task{ID: "task", Status: a2a.TaskStatus{State: state}, Artifacts: []*a2a.Artifact{{Parts: a2a.ContentParts{a2a.NewTextPart("first"), a2a.NewTextPart(" second")}}}}
+	return &a2a.Task{ID: "task", Status: a2a.TaskStatus{State: state}, Artifacts: []*a2a.Artifact{{Parts: a2a.ContentParts{responsePart("first second")}}}}
+}
+
+func responsePart(text string) *a2a.Part {
+	p := a2a.NewDataPart(contract.Response{RequestID: "request-id", AgentID: "go", Message: text})
+	p.MediaType = contract.JSONMediaType
+
+	return p
+}
+
+func agentRequest(text string) contract.Request {
+	return contract.Request{RequestID: "request-id", AgentID: "go", Message: text}
 }
 
 func TestTaskLifecycleAndNormalization(t *testing.T) {
@@ -47,7 +59,7 @@ func TestTaskLifecycleAndNormalization(t *testing.T) {
 		wantErr        error
 		polls, cancels int
 	}{
-		{"direct", a2a.NewMessage(a2a.MessageRoleAgent, a2a.NewTextPart("answer")), nil, nil, "answer", nil, 0, 0},
+		{"direct", a2a.NewMessage(a2a.MessageRoleAgent, responsePart("answer")), nil, nil, "answer", nil, 0, 0},
 		{"complete", task(a2a.TaskStateCompleted), nil, nil, "first second", nil, 0, 0},
 		{"poll complete", task(a2a.TaskStateWorking), task(a2a.TaskStateCompleted), nil, "first second", nil, 1, 0},
 		{"failed", task(a2a.TaskStateFailed), nil, nil, "", delegation.ErrAgentFailed, 0, 0},
@@ -58,14 +70,14 @@ func TestTaskLifecycleAndNormalization(t *testing.T) {
 		{"unknown", task(a2a.TaskState("future")), nil, nil, "", delegation.ErrAgentContract, 0, 0},
 		{"limit", task(a2a.TaskStateWorking), task(a2a.TaskStateWorking), nil, "", delegation.ErrTaskIncomplete, 2, 1},
 		{"ambiguous send", nil, nil, errors.New("lost after dispatch"), "", delegation.ErrAgentExecution, 0, 0},
-		{"nontext", a2a.NewMessage(a2a.MessageRoleAgent, a2a.NewDataPart(map[string]string{"x": "y"})), nil, nil, "", delegation.ErrUnsupportedOutput, 0, 0},
+		{"invalid contract", a2a.NewMessage(a2a.MessageRoleAgent, a2a.NewDataPart(map[string]string{"x": "y"})), nil, nil, "", delegation.ErrAgentContract, 0, 0},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			f := &fakeClient{initial: tt.initial, next: tt.next, sendErr: tt.sendErr}
-			r := &delegation.Remote{Client: f, Config: config.Agent{Timeout: time.Second, PollInterval: time.Millisecond, MaxPolls: 2}}
+			r := &delegation.Remote{Client: f, Transport: "JSONRPC", Config: config.Agent{ID: "go", Timeout: time.Second, PollInterval: time.Millisecond, MaxPolls: 2}}
 
-			text, err := r.Invoke(context.Background(), "request")
+			response, err := r.Invoke(context.Background(), agentRequest("request"))
 			if !errors.Is(err, tt.wantErr) {
 				t.Fatalf("error=%v want %v", err, tt.wantErr)
 			}
@@ -74,8 +86,8 @@ func TestTaskLifecycleAndNormalization(t *testing.T) {
 				t.Fatalf("lost send cause: %v", err)
 			}
 
-			if text != tt.want || f.sends != 1 || f.polls != tt.polls || f.cancels != tt.cancels {
-				t.Fatalf("text=%q sends=%d polls=%d cancels=%d", text, f.sends, f.polls, f.cancels)
+			if response.Message != tt.want || f.sends != 1 || f.polls != tt.polls || f.cancels != tt.cancels {
+				t.Fatalf("text=%q sends=%d polls=%d cancels=%d", response.Message, f.sends, f.polls, f.cancels)
 			}
 		})
 	}
@@ -84,9 +96,9 @@ func TestTaskLifecycleAndNormalization(t *testing.T) {
 func TestExecutionErrorPreservesCause(t *testing.T) {
 	cause := &url.Error{Op: "Post", URL: "http://agent", Err: errors.New("connection lost")}
 	client := &fakeClient{sendErr: cause}
-	remote := &delegation.Remote{Client: client, Config: config.Agent{Timeout: time.Second}}
+	remote := &delegation.Remote{Client: client, Transport: "JSONRPC", Config: config.Agent{ID: "go", Timeout: time.Second}}
 
-	_, err := remote.Invoke(t.Context(), "request")
+	_, err := remote.Invoke(t.Context(), agentRequest("request"))
 	err = fmt.Errorf("invoke specialist: %w", err)
 
 	var got *url.Error
@@ -99,7 +111,7 @@ func TestTaskDeadlineAndCancellation(t *testing.T) {
 	for _, cancelled := range []bool{false, true} {
 		t.Run(map[bool]string{false: "deadline", true: "cancel"}[cancelled], func(t *testing.T) {
 			f := &fakeClient{initial: task(a2a.TaskStateWorking), next: task(a2a.TaskStateWorking)}
-			r := &delegation.Remote{Client: f, Config: config.Agent{Timeout: 5 * time.Millisecond, PollInterval: time.Second, MaxPolls: 10}}
+			r := &delegation.Remote{Client: f, Transport: "JSONRPC", Config: config.Agent{ID: "go", Timeout: 5 * time.Millisecond, PollInterval: time.Second, MaxPolls: 10}}
 
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
@@ -111,7 +123,7 @@ func TestTaskDeadlineAndCancellation(t *testing.T) {
 				defer stop.Stop()
 			}
 
-			_, err := r.Invoke(ctx, "request")
+			_, err := r.Invoke(ctx, agentRequest("request"))
 
 			want := context.DeadlineExceeded
 			if cancelled {
@@ -131,7 +143,7 @@ func TestAlreadyCanceledNeverDispatches(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
-	if _, err := r.Invoke(ctx, "message"); !errors.Is(err, context.Canceled) || f.sends != 0 {
+	if _, err := r.Invoke(ctx, agentRequest("message")); !errors.Is(err, context.Canceled) || f.sends != 0 {
 		t.Fatalf("err=%v sends=%d", err, f.sends)
 	}
 }
@@ -147,6 +159,14 @@ func TestCardValidationAndPreference(t *testing.T) {
 	}{
 		{"prefer gRPC", func(*a2a.AgentCard) {}, "GRPC", nil},
 		{"JSON only", func(c *a2a.AgentCard) { c.SupportedInterfaces = c.SupportedInterfaces[:1] }, "JSONRPC", nil},
+		{"gRPC lacks protobuf modes", func(c *a2a.AgentCard) {
+			c.DefaultInputModes = []string{contract.JSONMediaType}
+			c.DefaultOutputModes = []string{contract.JSONMediaType}
+		}, "JSONRPC", nil},
+		{"skill requires JSON", func(c *a2a.AgentCard) {
+			c.Skills[0].InputModes = []string{contract.JSONMediaType}
+			c.Skills[0].OutputModes = []string{contract.JSONMediaType}
+		}, "JSONRPC", nil},
 		{"untrusted destination", func(c *a2a.AgentCard) { c.SupportedInterfaces[0].URL = "http://127.0.0.1:9999/invoke" }, "", delegation.ErrUntrustedDestination},
 		{"protocol", func(c *a2a.AgentCard) {
 			for _, i := range c.SupportedInterfaces {

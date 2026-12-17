@@ -14,6 +14,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/ddtmachado/agent-routing-lab/internal/config"
+	"github.com/ddtmachado/agent-routing-lab/internal/contract"
 	"github.com/ddtmachado/agent-routing-lab/internal/delegation"
 	"github.com/ddtmachado/agent-routing-lab/internal/requestlog"
 	"github.com/ddtmachado/agent-routing-lab/internal/routing"
@@ -216,7 +217,9 @@ func (s *Service) run(ctx context.Context, id, text string) (Response, error) {
 
 				result.AgentID, result.Transport, result.Routing = target, remote.Transport, meta
 				start = time.Now()
-				result.Answer, err = remote.Invoke(ic, ic.UserContent().Parts[0].Text)
+				response, err := remote.Invoke(ic, contract.Request{RequestID: id, AgentID: target, Message: ic.UserContent().Parts[0].Text})
+				result.Answer = response.Message
+
 				log.Info().Str("phase", "delegation").Str("agent_id", target).Str("transport", remote.Transport).Int64("duration_ms", time.Since(start).Milliseconds()).Msg("phase finished")
 
 				if err != nil {

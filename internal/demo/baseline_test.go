@@ -11,6 +11,7 @@ import (
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/a2aproject/a2a-go/v2/a2aclient"
 	a2agrpc "github.com/a2aproject/a2a-go/v2/a2agrpc/v1"
+	"github.com/ddtmachado/agent-routing-lab/internal/contract"
 	"github.com/ddtmachado/agent-routing-lab/internal/demo"
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/runner"
@@ -67,12 +68,18 @@ func TestReleasedBaselineBothBindings(t *testing.T) {
 			}()
 
 			calls := 0
+			request := contract.Request{RequestID: "baseline", AgentID: "go", Message: "Go errors"}
+
+			part, err := contract.EncodeRequest(request, binding)
+			if err != nil {
+				t.Fatal(err)
+			}
 
 			a, err := agent.New(agent.Config{Name: "explicit_router", Run: func(ic agent.InvocationContext) iter.Seq2[*session.Event, error] {
 				return func(yield func(*session.Event, error) bool) {
 					calls++
 
-					res, err := c.SendMessage(ic, &a2a.SendMessageRequest{Message: a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("Go errors"))})
+					res, err := c.SendMessage(ic, &a2a.SendMessageRequest{Message: a2a.NewMessage(a2a.MessageRoleUser, part)})
 					if err != nil {
 						yield(nil, err)
 						return
@@ -81,6 +88,12 @@ func TestReleasedBaselineBothBindings(t *testing.T) {
 					task, ok := res.(*a2a.Task)
 					if !ok || task.Status.State != a2a.TaskStateCompleted || len(task.Artifacts) == 0 {
 						t.Errorf("unexpected result: %+v", res)
+						return
+					}
+
+					response, err := contract.DecodeResponse(task.Artifacts[0].Parts, request, binding)
+					if err != nil || response.Message == "" {
+						t.Errorf("invalid application response: %+v, %v", response, err)
 					}
 				}
 			}})
@@ -101,6 +114,31 @@ func TestReleasedBaselineBothBindings(t *testing.T) {
 
 			if calls != 1 {
 				t.Fatalf("dispatches = %d", calls)
+			}
+
+			for _, invalid := range []contract.Request{
+				{RequestID: "wrong-agent", AgentID: "general", Message: "Go errors"},
+				{AgentID: "go", Message: "Go errors"},
+			} {
+				var invalidPart *a2a.Part
+				if invalid.RequestID == "" {
+					invalidPart = a2a.NewDataPart(invalid)
+
+					invalidPart.MediaType = contract.JSONMediaType
+					if binding == a2a.TransportProtocolGRPC {
+						invalidPart = a2a.NewRawPart(nil)
+						invalidPart.MediaType = contract.ProtobufMediaType
+					}
+				} else {
+					invalidPart, err = contract.EncodeRequest(invalid, binding)
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+
+				if _, err := c.SendMessage(ctx, &a2a.SendMessageRequest{Message: a2a.NewMessage(a2a.MessageRoleUser, invalidPart)}); err == nil {
+					t.Fatal("server accepted an invalid application request")
+				}
 			}
 		})
 	}

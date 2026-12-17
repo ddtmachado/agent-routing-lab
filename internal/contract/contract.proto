@@ -1,0 +1,18 @@
+syntax = "proto3";
+
+package lab.contract.v1;
+
+option go_package = "github.com/ddtmachado/agent-routing-lab/internal/contract/contractpb";
+
+// These are application payloads inside the official A2A envelope, not A2A replacements.
+message Request {
+  string request_id = 1;
+  string agent_id = 2;
+  string message = 3;
+}
+
+message Response {
+  string request_id = 1;
+  string agent_id = 2;
+  string message = 3;
+}

@@ -9,6 +9,7 @@ import (
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/a2aproject/a2a-go/v2/a2asrv"
+	"github.com/ddtmachado/agent-routing-lab/internal/contract"
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/plugin"
@@ -49,6 +50,39 @@ func Handler(role string) (a2asrv.RequestHandler, error) { //nolint:ireturn // T
 	}
 	// A session service per execution prevents cross-request conversation retention.
 	executor := adka2a.NewExecutor(adka2a.ExecutorConfig{
+		A2APartConverter: func(_ context.Context, event a2a.Event, _ *a2a.Part) (*genai.Part, error) {
+			msg, ok := event.(*a2a.Message)
+			if !ok || msg == nil || msg.Role != a2a.MessageRoleUser {
+				return nil, a2a.ErrInvalidParams
+			}
+
+			req, _, err := contract.DecodeRequest(msg.Parts, role)
+			if err != nil {
+				return nil, a2a.ErrInvalidParams
+			}
+
+			return genai.NewPartFromText(req.Message), nil
+		},
+		BeforeExecuteCallback: func(ctx context.Context, ec *a2asrv.ExecutorContext) (context.Context, error) {
+			if ec.Message == nil {
+				return nil, a2a.ErrInvalidParams
+			}
+
+			req, binding, err := contract.DecodeRequest(ec.Message.Parts, role)
+			if err != nil {
+				return nil, a2a.ErrInvalidParams
+			}
+
+			return context.WithValue(ctx, invocationKey{}, invocation{request: req, binding: binding}), nil
+		},
+		GenAIPartConverter: func(ctx context.Context, _ *session.Event, part *genai.Part) (*a2a.Part, error) {
+			call, ok := ctx.Value(invocationKey{}).(invocation)
+			if !ok || part == nil {
+				return nil, contract.ErrInvalid
+			}
+
+			return contract.EncodeResponse(contract.Response{RequestID: call.request.RequestID, AgentID: role, Message: part.Text}, call.binding)
+		},
 		RunnerProvider: func(_ context.Context, _ *a2asrv.ExecutorContext, p *plugin.Plugin) (adka2a.RunnerConfig, adka2a.Runner, error) {
 			s := session.InMemoryService()
 			r, err := runner.New(runner.Config{AppName: role, Agent: a, SessionService: s, AutoCreateSession: true, PluginConfig: runner.PluginConfig{Plugins: []*plugin.Plugin{p}}})
@@ -60,6 +94,13 @@ func Handler(role string) (a2asrv.RequestHandler, error) { //nolint:ireturn // T
 	return a2asrv.NewHandler(executor), nil
 }
 
+type invocationKey struct{}
+
+type invocation struct {
+	request contract.Request
+	binding a2a.TransportProtocol
+}
+
 // The executor intentionally exposes the non-variadic subset of Runner.Run.
 type singleRun struct{ r *runner.Runner }
 
@@ -69,12 +110,14 @@ func (s singleRun) Run(ctx context.Context, user, id string, msg *genai.Content,
 
 // Card declares only the bindings actually served.
 func Card(role, jsonURL, grpcTarget string) *a2a.AgentCard {
-	c := &a2a.AgentCard{Name: role, Description: "Curated offline " + role, Version: "0.1.0",
-		DefaultInputModes: []string{"text/plain"}, DefaultOutputModes: []string{"text/plain"},
+	c := &a2a.AgentCard{Name: role, Description: "Curated offline " + role, Version: "0.2.0",
+		DefaultInputModes: []string{contract.JSONMediaType}, DefaultOutputModes: []string{contract.JSONMediaType},
 		Skills:              []a2a.AgentSkill{{ID: role, Name: role, Description: "Fixed educational response", Tags: []string{role}}},
 		SupportedInterfaces: []*a2a.AgentInterface{a2a.NewAgentInterface(jsonURL, a2a.TransportProtocolJSONRPC)}}
 	if grpcTarget != "" {
 		c.SupportedInterfaces = append(c.SupportedInterfaces, a2a.NewAgentInterface(grpcTarget, a2a.TransportProtocolGRPC))
+		c.DefaultInputModes = append(c.DefaultInputModes, contract.ProtobufMediaType)
+		c.DefaultOutputModes = append(c.DefaultOutputModes, contract.ProtobufMediaType)
 	}
 
 	return c
