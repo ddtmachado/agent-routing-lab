@@ -21,7 +21,7 @@ import (
 
 var answers = map[string]string{
 	"go":           "Curated Go help: pass context.Context explicitly, check errors, keep interfaces small, and use gofmt and table-driven tests. This demo does not generate an answer to arbitrary Go questions.",
-	"architecture": "Curated architecture explanation: REST is the public boundary; an explicit ADK workflow selects one agent; A2A defines agent messages and tasks, while gRPC and JSON-RPC are transport bindings. This is a fixed educational response.",
+	"architecture": "Curated architecture explanation: REST is the public boundary; an explicit Go, ADK or MAF workflow selects one agent; A2A defines agent messages and tasks, while gRPC and JSON-RPC are transport bindings. This is a fixed educational response.",
 	"general":      "Curated general-purpose fallback: I provide general lab help, including requests outside specialist scope or below the routing threshold. I cannot intelligently answer arbitrary questions. Choose Go help or architecture explanation.",
 }
 

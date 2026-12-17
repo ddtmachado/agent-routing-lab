@@ -1,5 +1,28 @@
 # MVP verification record
 
+## Publication-preparation checks
+
+Local run on 2026-12-17, Windows amd64:
+
+- Full tests passed on Go 1.27.5 and the new minimum Go 1.26.12. Vet, command
+  builds, formatting, and CI-pinned golangci-lint v2.16.0 passed on Go 1.27.5.
+- Pinned govulncheck v1.11.0 found reachable GO-2026-7051 before the dependency
+  update. After updating x/net to v0.64.0, its required x/crypto to v0.60.0,
+  and the Go minimum to 1.26.12, it reported no vulnerabilities on Windows
+  with both tested Go toolchains and for the Linux target with Go 1.27.5.
+- Both PowerShell and Git Bash offline smoke passed for each of `go`, `adk`,
+  and `maf`, exercising both transports and both fallback cases. All owned
+  demo listeners were released. Git Bash on Windows is not native Linux.
+- actionlint v1.7.12, shell syntax, local documentation links/anchors, patch
+  whitespace, and dotenv ignore boundaries were checked.
+- Existing main CI [run 50073066539](https://github.com/ddtmachado/agent-routing-lab/actions/runs/50073066539)
+  at revision `0f5d120` was inspected: all nine jobs succeeded, including native
+  Linux verification/race and every Windows/Linux runtime smoke combination.
+  That run predates these preparation changes; it is not CI evidence for this
+  working tree. New native Linux and race results still require a new CI run.
+- No paid Azure inference, cloud provisioning, publication, or history rewrite
+  occurred. These checks do not replace ownership and disclosure clearance.
+
 ## Three-runtime verification
 
 Local run on 2026-12-17, Windows amd64, Go 1.27.5:

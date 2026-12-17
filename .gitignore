@@ -4,5 +4,8 @@
 *.exe
 coverage.out
 .env
+.env.*
+!.env.example
+.envrc
 *.key
 *.pem
