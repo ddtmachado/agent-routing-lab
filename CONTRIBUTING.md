@@ -5,9 +5,9 @@ focused on explicit orchestration, bounded execution, clear examples, and
 repeatable offline behavior. The deferred roadmap is not an implementation
 commitment. Support and review are best effort; there is no response-time SLA.
 
-The repository is currently private and publication/licensing clearance is
-pending. Contribute only material you are authorized to share. Do not copy
-proprietary examples, real prompts/data, credentials, or internal infrastructure
+The repository is [MIT-licensed](LICENSE). Contribute only material you are
+authorized to share under that license. Dependencies retain their own licenses.
+Do not copy proprietary examples, real prompts/data, credentials, or internal infrastructure
 details into code, issues, PRs, logs, or screenshots.
 
 ## Setup and verification

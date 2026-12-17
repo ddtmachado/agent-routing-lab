@@ -19,13 +19,11 @@ commitment is offered.
 
 Do not put exploit details, credentials, customer data, or sensitive logs in
 public issues or PRs. If GitHub shows **Report a vulnerability** on the
-repository's Security tab, use that private reporting route. Its availability
-has not been confirmed for the current private repository.
+repository's Security tab, use that private reporting route.
 
-During the private internal preview, use an existing approved private channel
-to the repository owner. If you have no such channel and private reporting is
-unavailable, request a private reporting route without disclosing the issue's
-details. The owner must establish and verify that route before public launch.
+Otherwise, use an existing approved private channel to the repository owner.
+If you have no such channel and private reporting is unavailable, request a
+private reporting route without disclosing the issue's details.
 
 Include affected revisions, a minimal sanitized reproduction, expected impact,
 and any proposed mitigation. Never include a live token or production data.
