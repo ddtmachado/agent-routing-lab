@@ -1,9 +1,21 @@
 # Released compatibility baseline
 
+## Publication-preparation dependency update
+
+The current module minimum is Go 1.26.12. The publication-preparation scan found
+a reachable IDNA advisory, [GO-2026-7051](https://pkg.go.dev/vuln/GO-2026-7051),
+in golang.org/x/net v0.62.0. The graph now selects x/net v0.64.0 and its required
+x/crypto v0.60.0. The Go minimum also includes the advisory's standard-library
+fix on the 1.26 release line; local verification uses patched Go 1.27.5.
+No framework versions or application protocol definitions changed. This does
+not assert that every future advisory or deployment risk has been addressed.
+
+## Original runtime compatibility gate
+
 The original Windows baseline used Go 1.27.4, ADK v2.9.2, and A2A Go v2.8.0.
 The routing-runtime compatibility gate was repeated with Go 1.27.5, Google ADK
 v2.9.2, Microsoft Agent Framework Go v0.4.0, and official a2a-go/v2 v2.9.0,
-implementing A2A protocol 1.0. Module minimum remains Go 1.26.10.
+implementing A2A protocol 1.0. The module minimum at that gate was Go 1.26.10.
 No legacy or copied A2A types are used.
 
 MAF is the official preview SDK, pinned to release v0.4.0
