@@ -154,6 +154,7 @@ It classifies requests; it does not turn the sample specialists into generative 
 - [Contributing and verification commands](CONTRIBUTING.md)
 - [Security limitations and reporting](SECURITY.md)
 
-The repository remains private pending ownership and publication clearance.
-MIT is the intended license, but **no license has been granted yet**. Confirm
-rights, attribution, and approval before redistributing.
+## License
+
+Licensed under the [MIT License](LICENSE), copyright (c) 2026 ddtmachado.
+Dependencies retain their own licenses and attribution requirements.

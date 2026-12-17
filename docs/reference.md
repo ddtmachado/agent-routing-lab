@@ -429,9 +429,9 @@ resource/path, 422 a deployment/contract mismatch, and 429 quota. Resolve the
 upstream issue or explicitly select mock; the program never hides it.
 Check request-correlated logs without enabling sensitive body logging.
 
-The repository remains private. MIT is the intended license, but no license has
-been granted and public release is not approved. Review attribution, sample-data
-provenance and relevant ownership requirements before sharing. Required pre-code guidance references are in
+The repository is [MIT-licensed](../LICENSE). Dependencies retain their own
+licenses and attribution requirements. Share only material you are authorized
+to disclose. Required pre-code guidance references are in
 [repository instructions](../.github/copilot-instructions.md).
 
 ## Later roadmap (not implemented)

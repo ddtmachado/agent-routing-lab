@@ -19,7 +19,9 @@ Keep Go commands under cmd and implementation under internal. Use idiomatic Go,
 small consumer-owned interfaces, context propagation, explicit errors, structured
 logs without bodies or secrets, gofmt, go vet, and focused table-driven tests.
 Do not silently substitute mock routing after an external service failure.
-Keep this repository private; license and publication remain undecided.
+The owner has authorized public release under the MIT license in LICENSE.
+Do not publish credentials, confidential data, or material without disclosure
+rights. Preserve third-party licenses and attribution requirements.
 
 Before marking any task complete or creating a commit, run `golangci-lint run`
 from the repository root with the version pinned in `.github/workflows/ci.yml`.
