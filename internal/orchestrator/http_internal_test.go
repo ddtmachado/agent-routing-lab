@@ -64,7 +64,7 @@ func TestRESTMediaAndConcurrencyBounds(t *testing.T) {
 	}
 
 	c.Server.MaxInFlight = 1
-	s := New(c, nil, nil)
+	s := New(c, nil)
 	r := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/messages", strings.NewReader(`{"message":"x"}`))
 	w := httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, r)

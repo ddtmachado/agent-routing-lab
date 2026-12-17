@@ -25,6 +25,11 @@ import (
 	"github.com/ddtmachado/agent-routing-lab/internal/demo"
 	"github.com/ddtmachado/agent-routing-lab/internal/orchestrator"
 	"github.com/ddtmachado/agent-routing-lab/internal/routing"
+	"github.com/ddtmachado/agent-routing-lab/internal/routing/mock"
+	"github.com/ddtmachado/agent-routing-lab/internal/workflow"
+	"github.com/ddtmachado/agent-routing-lab/internal/workflow/adk"
+	"github.com/ddtmachado/agent-routing-lab/internal/workflow/maf"
+	"github.com/ddtmachado/agent-routing-lab/internal/workflow/purego"
 	"github.com/rs/zerolog"
 	"github.com/rs/zerolog/log"
 	"google.golang.org/grpc"
@@ -39,6 +44,19 @@ type fixture struct {
 	ambiguous            atomic.Bool
 	block                atomic.Bool
 	cancelObserved       chan struct{}
+}
+
+func newService(c config.Config, classifier routing.Classifier, registry *delegation.Registry) *orchestrator.Service {
+	steps := workflow.Steps{Classifier: classifier, Policy: routing.NewPolicy(c), Dispatcher: registry, Timeout: c.Routing.Timeout, Runtime: c.Orchestration.Runtime}
+
+	switch c.Orchestration.Runtime {
+	case "adk":
+		return orchestrator.New(c, adk.Runner{Steps: steps})
+	case "maf":
+		return orchestrator.New(c, maf.Runner{Steps: steps})
+	default:
+		return orchestrator.New(c, purego.Runner{Steps: steps})
+	}
 }
 
 func setup(t *testing.T) *fixture {
@@ -184,10 +202,34 @@ func request(t *testing.T, h http.Handler, body string) (*httptest.ResponseRecor
 	return w, out
 }
 
-func TestEndToEndThreeRolesAndOneDispatch(t *testing.T) {
+func TestRuntimeRESTConformance(t *testing.T) {
+	for _, runtime := range []string{"go", "adk", "maf"} {
+		t.Run(runtime, func(t *testing.T) {
+			t.Setenv("LAB_ORCHESTRATION_RUNTIME", runtime)
+
+			for _, test := range []struct {
+				name string
+				run  func(*testing.T)
+			}{
+				{"roles-and-transports", endToEndThreeRolesAndOneDispatch},
+				{"redacted-correlated-logs", requestLogsKeepCorrelationAndExcludeSensitiveData},
+				{"ambiguous-send-no-replay", ambiguousGRPCFailureNeverReplayed},
+				{"fallback-and-classifier-errors", policyNeverDispatchesOnClassifierErrorsAndFallbackNeverRecurses},
+				{"input-bounds", restInputBounds},
+				{"maximum-body", maximumRESTBodyLeavesRoomForA2AEncoding},
+				{"socket", restOverSocket},
+				{"concurrent-requests", concurrentRequestsReuseClients},
+			} {
+				t.Run(test.name, test.run)
+			}
+		})
+	}
+}
+
+func endToEndThreeRolesAndOneDispatch(t *testing.T) {
 	f := setup(t)
 	p := routing.NewPolicy(f.c)
-	s := orchestrator.New(f.c, routing.Mock{Criteria: p.Criteria}, f.registry)
+	s := newService(f.c, mock.Classifier{Criteria: p.Criteria}, f.registry)
 
 	for _, tt := range []struct{ text, id, transport, reason string }{
 		{"Go error handling", "go", "GRPC", ""},
@@ -210,7 +252,7 @@ func TestEndToEndThreeRolesAndOneDispatch(t *testing.T) {
 	}
 }
 
-func TestRequestLogsKeepCorrelationAndExcludeSensitiveData(t *testing.T) {
+func requestLogsKeepCorrelationAndExcludeSensitiveData(t *testing.T) {
 	f := setup(t)
 
 	p := routing.NewPolicy(f.c)
@@ -220,7 +262,7 @@ func TestRequestLogsKeepCorrelationAndExcludeSensitiveData(t *testing.T) {
 		status     int
 		code       string
 	}{
-		{"success", routing.Mock{Criteria: p.Criteria}, http.StatusOK, ""},
+		{"success", mock.Classifier{Criteria: p.Criteria}, http.StatusOK, ""},
 		{"failure", classifierFunc(func(context.Context, string) (routing.Decision, error) {
 			return routing.Decision{}, fmt.Errorf("%w: DO_NOT_LOG upstream body", routing.ErrClassifierContract)
 		}), http.StatusBadGateway, "classifier_contract"},
@@ -233,7 +275,7 @@ func TestRequestLogsKeepCorrelationAndExcludeSensitiveData(t *testing.T) {
 
 			t.Cleanup(func() { log.Logger = previous })
 
-			s := orchestrator.New(f.c, tt.classifier, f.registry)
+			s := newService(f.c, tt.classifier, f.registry)
 
 			w, _ := request(t, s.Handler(), `{"message":"Go DO_NOT_LOG user body"}`)
 			if w.Code != tt.status {
@@ -301,11 +343,11 @@ func TestRequestLogsKeepCorrelationAndExcludeSensitiveData(t *testing.T) {
 	}
 }
 
-func TestAmbiguousGRPCFailureNeverReplayed(t *testing.T) {
+func ambiguousGRPCFailureNeverReplayed(t *testing.T) {
 	f := setup(t)
 	f.ambiguous.Store(true)
 	p := routing.NewPolicy(f.c)
-	s := orchestrator.New(f.c, routing.Mock{Criteria: p.Criteria}, f.registry)
+	s := newService(f.c, mock.Classifier{Criteria: p.Criteria}, f.registry)
 
 	w, _ := request(t, s.Handler(), `{"message":"Go errors"}`)
 	if w.Code != 502 || !strings.Contains(w.Body.String(), "agent_execution") {
@@ -354,7 +396,7 @@ func (c *countingClient) CancelTask(context.Context, *a2a.CancelTaskRequest) (*a
 	return nil, errors.New("unexpected cancel")
 }
 
-func TestPolicyNeverDispatchesOnClassifierErrorsAndFallbackNeverRecurses(t *testing.T) {
+func policyNeverDispatchesOnClassifierErrorsAndFallbackNeverRecurses(t *testing.T) {
 	c, err := config.Load(filepath.Join("..", "..", "configs", "offline.yaml"))
 	if err != nil {
 		t.Fatal(err)
@@ -362,12 +404,12 @@ func TestPolicyNeverDispatchesOnClassifierErrorsAndFallbackNeverRecurses(t *test
 
 	p := routing.NewPolicy(c)
 
-	d, err := (routing.Mock{Criteria: p.Criteria}).Classify(context.Background(), "unrelated")
+	d, err := (mock.Classifier{Criteria: p.Criteria}).Classify(context.Background(), "unrelated")
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	low, err := (routing.Mock{Criteria: p.Criteria}).Classify(context.Background(), "ambiguous")
+	low, err := (mock.Classifier{Criteria: p.Criteria}).Classify(context.Background(), "ambiguous")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -389,7 +431,7 @@ func TestPolicyNeverDispatchesOnClassifierErrorsAndFallbackNeverRecurses(t *test
 		t.Run(tt.name, func(t *testing.T) {
 			client := &countingClient{fail: tt.fail}
 			reg := &delegation.Registry{Agents: map[string]*delegation.Remote{"general": {Client: client, Config: c.Agents[2], Transport: "JSONRPC"}}}
-			s := orchestrator.New(c, classifierFunc(func(context.Context, string) (routing.Decision, error) { return tt.decision, tt.err }), reg)
+			s := newService(c, classifierFunc(func(context.Context, string) (routing.Decision, error) { return tt.decision, tt.err }), reg)
 
 			w, _ := request(t, s.Handler(), `{"message":"test"}`)
 			if w.Code != tt.status || int(client.calls.Load()) != tt.calls || strings.Contains(w.Body.String(), "secret") {
@@ -399,13 +441,13 @@ func TestPolicyNeverDispatchesOnClassifierErrorsAndFallbackNeverRecurses(t *test
 	}
 }
 
-func TestRESTInputBounds(t *testing.T) {
+func restInputBounds(t *testing.T) {
 	c, err := config.Load(filepath.Join("..", "..", "configs", "offline.yaml"))
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	s := orchestrator.New(c, classifierFunc(func(context.Context, string) (routing.Decision, error) {
+	s := newService(c, classifierFunc(func(context.Context, string) (routing.Decision, error) {
 		t.Fatal("invalid input reached inference")
 		return routing.Decision{}, nil
 	}), nil)
@@ -422,11 +464,11 @@ func TestRESTInputBounds(t *testing.T) {
 	}
 }
 
-func TestMaximumRESTBodyLeavesRoomForA2AEncoding(t *testing.T) {
+func maximumRESTBodyLeavesRoomForA2AEncoding(t *testing.T) {
 	f := setup(t)
 	f.c.Server.MaxBody = 65536
 	p := routing.NewPolicy(f.c)
-	s := orchestrator.New(f.c, routing.Mock{Criteria: p.Criteria}, f.registry)
+	s := newService(f.c, mock.Classifier{Criteria: p.Criteria}, f.registry)
 
 	for _, prefix := range []string{"Go errors ", "Explain architecture "} {
 		body := `{"message":"` + prefix + strings.Repeat("<", 65536-len(prefix)-14) + `"}`
@@ -509,11 +551,11 @@ func BenchmarkBothTransports(b *testing.B) {
 	}
 }
 
-func TestRESTOverSocket(t *testing.T) {
+func restOverSocket(t *testing.T) {
 	f := setup(t)
 	p := routing.NewPolicy(f.c)
 
-	hs := httptest.NewServer(orchestrator.New(f.c, routing.Mock{Criteria: p.Criteria}, f.registry).Handler())
+	hs := httptest.NewServer(newService(f.c, mock.Classifier{Criteria: p.Criteria}, f.registry).Handler())
 	defer hs.Close()
 
 	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, hs.URL+"/v1/messages", bytes.NewBufferString(`{"message":"What is A2A?"}`))
@@ -544,11 +586,11 @@ func TestRESTOverSocket(t *testing.T) {
 	}
 }
 
-func TestConcurrentRequestsReuseClients(t *testing.T) {
+func concurrentRequestsReuseClients(t *testing.T) {
 	f := setup(t)
 	p := routing.NewPolicy(f.c)
 
-	hs := httptest.NewServer(orchestrator.New(f.c, routing.Mock{Criteria: p.Criteria}, f.registry).Handler())
+	hs := httptest.NewServer(newService(f.c, mock.Classifier{Criteria: p.Criteria}, f.registry).Handler())
 	defer hs.Close()
 
 	errs := make(chan error, 12)

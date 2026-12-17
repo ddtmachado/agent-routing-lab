@@ -18,10 +18,16 @@ import (
 
 // Config is the complete startup contract. Files are relative to the YAML file.
 type Config struct {
-	Development bool
-	Server      Server
-	Routing     Routing
-	Agents      []Agent
+	Development   bool
+	Server        Server
+	Routing       Routing
+	Orchestration Orchestration
+	Agents        []Agent
+}
+
+// Orchestration selects workflow scheduling independently of classification.
+type Orchestration struct {
+	Runtime string
 }
 
 // Server bounds the unauthenticated learning API.
@@ -70,8 +76,9 @@ func Load(path string) (Config, error) {
 	v.SetDefault("routing.backend", "mock")
 	v.SetDefault("routing.threshold", 0.65)
 	v.SetDefault("routing.timeout", "5s")
+	v.SetDefault("orchestration.runtime", "go")
 
-	for _, k := range []string{"development", "server.listen", "server.timeout", "server.max_body", "server.max_in_flight", "server.tls_cert", "server.tls_key", "routing.backend", "routing.prompt_file", "routing.fallback", "routing.threshold", "routing.endpoint", "routing.deployment", "routing.timeout"} {
+	for _, k := range []string{"development", "server.listen", "server.timeout", "server.max_body", "server.max_in_flight", "server.tls_cert", "server.tls_key", "orchestration.runtime", "routing.backend", "routing.prompt_file", "routing.fallback", "routing.threshold", "routing.endpoint", "routing.deployment", "routing.timeout"} {
 		if err := v.BindEnv(k, "LAB_"+strings.ToUpper(strings.ReplaceAll(k, ".", "_"))); err != nil {
 			return Config{}, err
 		}
@@ -109,6 +116,10 @@ var identifier = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,47}$`)
 
 // Validate rejects unsafe or inconsistent configuration before any dispatch.
 func (c Config) Validate() error {
+	if c.Orchestration.Runtime != "go" && c.Orchestration.Runtime != "adk" && c.Orchestration.Runtime != "maf" {
+		return fmt.Errorf("orchestration.runtime must be go, adk or maf")
+	}
+
 	if !duration(c.Server.Timeout, time.Second, time.Minute) || c.Server.MaxBody < 128 || c.Server.MaxBody > 65536 || c.Server.MaxInFlight < 1 || c.Server.MaxInFlight > 256 {
 		return fmt.Errorf("server bounds: timeout 1s..1m, max_body 128..65536, max_in_flight 1..256")
 	}

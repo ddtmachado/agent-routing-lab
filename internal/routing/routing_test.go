@@ -16,6 +16,8 @@ import (
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/policy"
 	"github.com/ddtmachado/agent-routing-lab/internal/config"
 	"github.com/ddtmachado/agent-routing-lab/internal/routing"
+	"github.com/ddtmachado/agent-routing-lab/internal/routing/azure"
+	"github.com/ddtmachado/agent-routing-lab/internal/routing/mock"
 )
 
 func testPolicy(t *testing.T) routing.Policy {
@@ -126,7 +128,7 @@ func TestAzureWireContract(t *testing.T) {
 			}))
 			defer s.Close()
 
-			a := &routing.Azure{Endpoint: s.URL, Deployment: "deployment", Instructions: "select one", Criteria: p.Criteria, Credential: testCredential{}, Client: s.Client()}
+			a := &azure.Classifier{Endpoint: s.URL, Deployment: "deployment", Instructions: "select one", Criteria: p.Criteria, Credential: testCredential{}, Client: s.Client()}
 
 			d, err := a.Classify(context.Background(), "Go errors")
 			if err == nil {
@@ -152,7 +154,7 @@ func TestAzureWireContract(t *testing.T) {
 
 func TestAzureAuthenticationDoesNotCallInference(t *testing.T) {
 	cause := errors.New("auth unavailable")
-	a := &routing.Azure{Credential: testCredential{err: cause}}
+	a := &azure.Classifier{Credential: testCredential{err: cause}}
 	_, err := a.Classify(context.Background(), "Go errors")
 
 	if !errors.Is(err, routing.ErrClassifierAuth) || !errors.Is(err, cause) {
@@ -180,7 +182,7 @@ func TestAzureLiveOptIn(t *testing.T) {
 
 	p := routing.NewPolicy(c)
 
-	a, err := routing.NewAzure(c, p)
+	a, err := azure.New(c, p)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -203,7 +205,7 @@ func TestAzureLiveOptIn(t *testing.T) {
 
 func TestOfflineFixtureEvaluation(t *testing.T) {
 	p := testPolicy(t)
-	m := routing.Mock{Criteria: p.Criteria}
+	m := mock.Classifier{Criteria: p.Criteria}
 	fixtures := []struct{ text, want string }{
 		{"Go error handling", "go"}, {"Golang interfaces", "go"}, {"Explain goroutines", "go"}, {"How do channels work?", "go"},
 		{"Explain architecture", "architecture"}, {"What is A2A?", "architecture"}, {"Compare gRPC and REST", "architecture"},

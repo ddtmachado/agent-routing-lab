@@ -38,13 +38,27 @@ jobs:
       - name: Race detector
         if: runner.os == 'Linux'
         run: go test -race ./... -count=1
+      - name: Linux shell syntax
+        if: runner.os == 'Linux'
+        run: bash -n scripts/demo.sh scripts/verify.sh
+  smoke:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        runtime: [go, adk, maf]
+    runs-on: ${{ matrix.os }}
+    env:
+      LAB_ORCHESTRATION_RUNTIME: ${{ matrix.runtime }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: true
       - name: Native four-process smoke
         if: runner.os == 'Windows'
         shell: pwsh
         run: .\scripts\demo.ps1 -Smoke
-      - name: Linux shell syntax
-        if: runner.os == 'Linux'
-        run: bash -n scripts/demo.sh scripts/verify.sh
       - name: Linux four-process smoke
         if: runner.os == 'Linux'
         run: bash scripts/demo.sh --smoke

@@ -2,22 +2,13 @@
 package routing
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"math"
-	"net/http"
-	"strings"
 	"time"
 
-	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
-	"github.com/Azure/azure-sdk-for-go/sdk/azcore/policy"
-	"github.com/Azure/azure-sdk-for-go/sdk/azidentity"
 	"github.com/ddtmachado/agent-routing-lab/internal/config"
-	"github.com/ddtmachado/agent-routing-lab/internal/requestlog"
 )
 
 var (
@@ -109,158 +100,6 @@ func (p Policy) Select(d Decision) (string, Metadata, error) {
 }
 
 func probability(v float64) bool { return !math.IsNaN(v) && !math.IsInf(v, 0) && v >= 0 && v <= 1 }
-
-// Mock is an explicit keyword fixture, not an SLM or a substitute on failure.
-type Mock struct{ Criteria map[string]string }
-
-func (m Mock) Classify(ctx context.Context, text string) (Decision, error) {
-	if err := ctx.Err(); err != nil {
-		return Decision{}, err
-	}
-
-	s := strings.ToLower(text)
-	label, score := "out_of_scope", 0.97
-
-	switch {
-	case strings.Contains(s, "ambiguous"):
-		label, score = "go", 0.4
-	case contains(s, "architecture", "a2a", "grpc", "orchestrat", "rest"):
-		label = "architecture"
-	case contains(s, "golang", "go ", "goroutine", "channel", "gofmt"):
-		label = "go"
-	}
-
-	if _, ok := m.Criteria[label]; !ok {
-		return Decision{}, fmt.Errorf("%w: mock requires go and architecture roles", ErrClassifierContract)
-	}
-
-	d := Decision{Label: label, Model: "deterministic-keywords-v1", Probabilities: map[string]float64{}}
-	for k := range m.Criteria {
-		d.Probabilities[k] = (1 - score) / float64(len(m.Criteria)-1)
-	}
-
-	d.Probabilities[label] = score
-
-	return d, nil
-}
-func contains(s string, terms ...string) bool {
-	for _, v := range terms {
-		if strings.Contains(s, v) {
-			return true
-		}
-	}
-
-	return false
-}
-
-// Azure calls Microsoft Decision directly with a reusable Entra credential.
-type Azure struct {
-	Endpoint, Deployment, Instructions string
-	Criteria                           map[string]string
-	Credential                         azcore.TokenCredential
-	Client                             *http.Client
-}
-
-// NewAzure constructs credentials but performs no inference or provisioning.
-func NewAzure(c config.Config, p Policy) (*Azure, error) {
-	cred, err := azidentity.NewDefaultAzureCredential(nil)
-	if err != nil {
-		return nil, err
-	}
-
-	return &Azure{Endpoint: strings.TrimRight(c.Routing.Endpoint, "/"), Deployment: c.Routing.Deployment, Instructions: c.Routing.Instructions, Criteria: p.Criteria, Credential: cred, Client: &http.Client{Timeout: c.Routing.Timeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}, nil
-}
-
-func (a *Azure) Classify(ctx context.Context, text string) (Decision, error) {
-	type question struct {
-		Type         string            `json:"type"`
-		Instructions string            `json:"instructions"`
-		Criteria     map[string]string `json:"criteria"`
-	}
-
-	body := struct {
-		Model     string              `json:"model"`
-		State     string              `json:"state"`
-		Questions map[string]question `json:"questions"`
-	}{a.Deployment, text, map[string]question{"route": {"choice", a.Instructions, a.Criteria}}}
-
-	b, err := json.Marshal(body)
-	if err != nil {
-		return Decision{}, err
-	}
-
-	token, err := a.Credential.GetToken(ctx, policy.TokenRequestOptions{Scopes: []string{"https://cognitiveservices.azure.com/.default"}})
-	if err != nil {
-		return Decision{}, fmt.Errorf("%w: %w", ErrClassifierAuth, err)
-	}
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, a.Endpoint+"/providers/microsoft/v1/systemone", bytes.NewReader(b))
-	if err != nil {
-		return Decision{}, err
-	}
-
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+token.Token)
-
-	res, err := a.Client.Do(req)
-	if err != nil {
-		return Decision{}, fmt.Errorf("%w: %w", ErrClassifierUnavailable, err)
-	}
-
-	defer func() {
-		if err := res.Body.Close(); err != nil {
-			requestlog.From(ctx).Warn().Str("code", "classifier_close").Msg("classifier response close failed")
-		}
-	}()
-
-	if res.StatusCode != http.StatusOK {
-		return Decision{}, fmt.Errorf("%w: Decision HTTP status %d", ErrClassifierUnavailable, res.StatusCode)
-	}
-
-	var wire struct {
-		Model   string `json:"model"`
-		Answers map[string]struct {
-			Type          string              `json:"type"`
-			Choice        string              `json:"choice"`
-			Confidence    *float64            `json:"confidence"`
-			Probabilities map[string]*float64 `json:"probabilities"`
-		} `json:"answers"`
-	}
-
-	data, err := io.ReadAll(io.LimitReader(res.Body, 65537))
-	if err != nil || len(data) > 65536 {
-		return Decision{}, fmt.Errorf("%w: Decision response exceeds bound or cannot be read", ErrClassifierContract)
-	}
-
-	if err := json.Unmarshal(data, &wire); err != nil {
-		return Decision{}, fmt.Errorf("%w: %w", ErrClassifierContract, err)
-	}
-
-	answer, ok := wire.Answers["route"]
-	if !ok || answer.Type != "choice" || wire.Model == "" {
-		return Decision{}, fmt.Errorf("%w: missing choice answer/model", ErrClassifierContract)
-	}
-
-	probabilities := make(map[string]float64, len(answer.Probabilities))
-	for label, value := range answer.Probabilities {
-		if value == nil {
-			return Decision{}, fmt.Errorf("%w: null probability", ErrClassifierContract)
-		}
-
-		probabilities[label] = *value
-	}
-
-	return Decision{Label: answer.Choice, Probabilities: probabilities, Confidence: answer.Confidence, Model: wire.Model}, nil
-}
-
-// New constructs the configured backend without an implicit failover.
-func New(c config.Config, p Policy) (Classifier, error) { //nolint:ireturn // The configured backend selects between mock and Azure implementations.
-	if c.Routing.Backend == "mock" {
-		return Mock{p.Criteria}, nil
-	}
-
-	return NewAzure(c, p)
-}
 
 // Timed bounds inference by both caller and configured timeout.
 func Timed(ctx context.Context, c Classifier, text string, timeout time.Duration) (Decision, error) {

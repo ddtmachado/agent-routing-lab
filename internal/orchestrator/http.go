@@ -1,4 +1,4 @@
-// Package orchestrator hosts the single-hop explicit ADK workflow behind REST.
+// Package orchestrator hosts the single-hop workflow behind REST.
 package orchestrator
 
 import (
@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"iter"
 	"mime"
 	"net/http"
 	"strings"
@@ -14,17 +13,12 @@ import (
 	"unicode/utf8"
 
 	"github.com/ddtmachado/agent-routing-lab/internal/config"
-	"github.com/ddtmachado/agent-routing-lab/internal/contract"
 	"github.com/ddtmachado/agent-routing-lab/internal/delegation"
 	"github.com/ddtmachado/agent-routing-lab/internal/requestlog"
 	"github.com/ddtmachado/agent-routing-lab/internal/routing"
+	"github.com/ddtmachado/agent-routing-lab/internal/workflow"
 	"github.com/google/uuid"
 	"github.com/rs/zerolog/log"
-	"google.golang.org/adk/v2/agent"
-	"google.golang.org/adk/v2/model"
-	"google.golang.org/adk/v2/runner"
-	"google.golang.org/adk/v2/session"
-	"google.golang.org/genai"
 )
 
 // Response is a final text answer with actual routing and binding metadata.
@@ -36,18 +30,21 @@ type Response struct {
 	Routing   routing.Metadata `json:"routing"`
 }
 
+// Runner is the execution subset required by REST ingress.
+type Runner interface {
+	Run(context.Context, workflow.Request) (workflow.Result, error)
+}
+
 // Service owns immutable startup dependencies and an ingress concurrency bound.
 type Service struct {
-	Config     config.Config
-	Classifier routing.Classifier
-	Policy     routing.Policy
-	Registry   *delegation.Registry
-	slots      chan struct{}
+	Config config.Config
+	Runner Runner
+	slots  chan struct{}
 }
 
 // New creates the REST handler without starting a listener.
-func New(c config.Config, classifier routing.Classifier, registry *delegation.Registry) *Service {
-	return &Service{Config: c, Classifier: classifier, Policy: routing.NewPolicy(c), Registry: registry, slots: make(chan struct{}, c.Server.MaxInFlight)}
+func New(c config.Config, runner Runner) *Service {
+	return &Service{Config: c, Runner: runner, slots: make(chan struct{}, c.Server.MaxInFlight)}
 }
 
 // Handler exposes only readiness and POST /v1/messages.
@@ -116,7 +113,7 @@ func (s *Service) messages(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	result, err := s.run(ctx, id, input.Message)
+	result, err := s.Runner.Run(ctx, workflow.Request{RequestID: id, Message: input.Message})
 	if err == nil {
 		err = ctx.Err()
 	}
@@ -130,7 +127,8 @@ func (s *Service) messages(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := json.NewEncoder(w).Encode(result); err != nil {
+	response := Response{RequestID: result.RequestID, AgentID: result.AgentID, Transport: result.Transport, Answer: result.Answer, Routing: result.Routing}
+	if err := json.NewEncoder(w).Encode(response); err != nil {
 		logger.Warn().Str("code", "client_write").Msg("response write failed")
 	}
 }
@@ -184,76 +182,4 @@ func writeError(w http.ResponseWriter, id, code string, status int) {
 	if err := json.NewEncoder(w).Encode(errorResponse{RequestID: id, Error: publicError{Code: code}}); err != nil {
 		log.Warn().Str("request_id", id).Str("code", "client_write").Msg("error response write failed")
 	}
-}
-
-func (s *Service) run(ctx context.Context, id, text string) (Response, error) {
-	result := Response{RequestID: id}
-
-	workflow, err := agent.New(agent.Config{Name: "explicit_router", Description: "One typed decision and one A2A dispatch",
-		Run: func(ic agent.InvocationContext) iter.Seq2[*session.Event, error] {
-			return func(yield func(*session.Event, error) bool) {
-				log := requestlog.From(ic)
-				start := time.Now()
-				d, err := routing.Timed(ic, s.Classifier, ic.UserContent().Parts[0].Text, s.Config.Routing.Timeout)
-
-				log.Info().Str("phase", "decision").Int64("duration_ms", time.Since(start).Milliseconds()).Msg("phase finished")
-
-				if err != nil {
-					yield(nil, err)
-					return
-				}
-
-				target, meta, err := s.Policy.Select(d)
-				if err != nil {
-					yield(nil, err)
-					return
-				}
-
-				remote, ok := s.Registry.Agents[target]
-				if !ok {
-					yield(nil, routing.ErrClassifierContract)
-					return
-				}
-
-				result.AgentID, result.Transport, result.Routing = target, remote.Transport, meta
-				start = time.Now()
-				response, err := remote.Invoke(ic, contract.Request{RequestID: id, AgentID: target, Message: ic.UserContent().Parts[0].Text})
-				result.Answer = response.Message
-
-				log.Info().Str("phase", "delegation").Str("agent_id", target).Str("transport", remote.Transport).Int64("duration_ms", time.Since(start).Milliseconds()).Msg("phase finished")
-
-				if err != nil {
-					yield(nil, err)
-					return
-				}
-
-				yield(&session.Event{LLMResponse: model.LLMResponse{Content: genai.NewContentFromText(result.Answer, genai.RoleModel)}}, nil)
-			}
-		}})
-	if err != nil {
-		return result, err
-	}
-
-	r, err := runner.New(runner.Config{AppName: "routing_lab", Agent: workflow, SessionService: session.InMemoryService(), AutoCreateSession: true})
-	if err != nil {
-		return result, err
-	}
-
-	final := false
-
-	for event, err := range r.Run(ctx, "request", id, genai.NewContentFromText(text, genai.RoleUser), agent.RunConfig{}) {
-		if err != nil {
-			return result, err
-		}
-
-		if event != nil && !event.Partial && event.Content != nil {
-			final = true
-		}
-	}
-
-	if !final || result.Answer == "" {
-		return result, delegation.ErrAgentContract
-	}
-
-	return result, nil
 }
