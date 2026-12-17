@@ -22,6 +22,7 @@ import (
 	"github.com/ddtmachado/agent-routing-lab/internal/config"
 	"github.com/ddtmachado/agent-routing-lab/internal/contract"
 	"github.com/ddtmachado/agent-routing-lab/internal/requestlog"
+	"github.com/ddtmachado/agent-routing-lab/internal/routing"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
@@ -81,6 +82,18 @@ type Registry struct {
 	Agents     map[string]*Remote
 	clients    []*a2aclient.Client
 	transports []*http.Transport
+}
+
+// Dispatch resolves one policy-selected ID without exposing the registry map.
+func (r *Registry) Dispatch(ctx context.Context, req contract.Request) (contract.Response, string, error) {
+	remote, ok := r.Agents[req.AgentID]
+	if !ok {
+		return contract.Response{}, "", routing.ErrClassifierContract
+	}
+
+	response, err := remote.Invoke(ctx, req)
+
+	return response, remote.Transport, err
 }
 
 // New discovers only configured card URLs and validates every advertised target.

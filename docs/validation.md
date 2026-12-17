@@ -1,5 +1,37 @@
 # MVP verification record
 
+## Three-runtime verification
+
+Local run on 2026-12-17, Windows amd64, Go 1.27.5:
+
+- The pinned MAF v0.4.0 workflow compatibility spike and existing ADK/A2A
+  compatibility tests passed with the resolved dependency graph documented in
+  `baseline.md`. No specialist implementation changes were required.
+- `go test ./... -count=1`, `go vet ./...`, and `go build ./cmd/...`: passed.
+  Common runtime tests exercise actual Go, ADK, and MAF execution, one
+  classification/at-most-one-dispatch counts, both fallback cases, classifier
+  failures, deadlines, cancellation, invalid results, and ambiguous-send failures.
+- REST integration coverage runs against all three runtimes with real local
+  gRPC and JSON-RPC servers, concurrency, correlation, body bounds, and redacted
+  request logs. Local HTTP/token fixtures exercise Azure classification through
+  every runtime without credentials or paid inference.
+- Both `.\scripts\demo.ps1 -Smoke` and `bash scripts/demo.sh --smoke` passed
+  separately for `go`, `adk`, and `maf`, using
+  `LAB_ORCHESTRATION_RUNTIME`. The shell runs used Git Bash and Python 3.15.2 on
+  Windows; they are not evidence of native Linux execution. Each run checked
+  both transports and both fallback cases and cleaned up its owned processes.
+- `go list -deps` for the neutral routing/workflow and `purego` packages found
+  no ADK, GenAI, or MAF imports. This is a package boundary, not a claim that the
+  selectable binary or module excludes SDK dependencies.
+- CI-pinned golangci-lint v2.16.0: passed with zero issues after formatting fixes.
+- `go test -race ./... -count=1` could not run locally: cgo is disabled and no
+  compatible C compiler is installed. Linux CI retains the race check and now
+  has Windows/Linux smoke jobs for every runtime; those remote results have not
+  been inspected.
+- Live Azure inference was not enabled. No provisioning or paid calls occurred.
+
+## Original baseline
+
 Local run on 2026-12-14, Windows amd64, Go 1.27.4:
 
 - `go test ./... -count=1`: passed, including real local gRPC and JSON-RPC

@@ -1,15 +1,57 @@
 # Agent routing lab
 
-Private, local-first Go learning MVP: **REST -> explicit ADK workflow -> typed
+Private, local-first Go learning MVP: **REST -> explicit workflow -> typed
 decision -> one A2A agent -> final text**. No autonomous planner, second model
 rerouting, cloud provisioning, or paid inference by default.
 
-The orchestrator uses Google ADK to execute the workflow, not merely as an
-import. All three sample services run curated responses through real ADK
-executors. The offline router is an explicitly labeled keyword mock, **not an
+The orchestrator defaults to a custom Go workflow, with Google ADK and Microsoft
+Agent Framework for Go (MAF) selectable as real workflow runtimes. Shared Go
+policy and delegation enforce the same single decision and single dispatch in
+each runtime. All three specialist sample services still run curated responses
+through real ADK executors. The offline router is an explicitly labeled keyword mock, **not an
 optimized SLM**. Azure Microsoft Decision is the configurable real classifier;
 it never generates specialist answers. The sample answers are fixed educational
 text, not reasoning or arbitrary question answering.
+
+## Workflow runtime selection
+
+Workflow scheduling and classification are independent:
+
+| Setting | Values | Default |
+|---|---|---|
+| `orchestration.runtime` / `LAB_ORCHESTRATION_RUNTIME` | `go`, `adk`, `maf` | `go` |
+| `routing.backend` / `LAB_ROUTING_BACKEND` | `mock`, `azure` | `mock` |
+
+Existing configuration without an orchestration section now selects **Go**.
+Set the runtime to `adk` to retain the previous execution mechanism. `go` means
+framework-free orchestration, not a new rules-based classifier. No runtime adds
+model calls or changes the specialist agent implementation. Unknown values fail
+startup; execution failures never select another runtime or classifier.
+
+```powershell
+$env:LAB_ORCHESTRATION_RUNTIME = "adk" # or "go", "maf"
+.\scripts\demo.ps1 -Smoke
+Remove-Item Env:\LAB_ORCHESTRATION_RUNTIME
+```
+
+On Linux, use `LAB_ORCHESTRATION_RUNTIME=maf bash scripts/demo.sh --smoke`.
+Both smoke commands remain offline regardless of the runtime.
+
+The neutral operations live in `internal\workflow`; `purego`, `adk`, and `maf`
+subpackages implement scheduling. REST consumes a small runner interface.
+`internal\routing` owns classifier contracts/policy, with separate `mock` and
+`azure` adapters; `internal\delegation` owns the shared official A2A execution.
+SDK types do not appear in the application interfaces.
+
+MAF uses the official [Go SDK v0.4.0](https://github.com/microsoft/agent-framework-go/releases/tag/v0.4.0),
+which is **public preview**. Its fixed two-node workflow runs locally with no
+checkpointing, retries, or model-driven tools. ADK uses a custom agent and
+ephemeral per-request session. All runtime state is request-local.
+
+These are packages in **one Go module**, not independently versioned plugins.
+The custom Go core does not import either workflow SDK, but the selectable
+orchestrator binary includes both, and ADK remains in the sample services.
+Selecting Go does not remove SDK downloads or isolate dependency versions.
 
 ## Windows PowerShell quick start
 
@@ -167,7 +209,7 @@ need application validation. Binary wire compatibility, JSON compatibility,
 generated Go source compatibility and semantic compatibility are separate
 concerns. Unknown additive fields are accepted, but missing existing fields
 and changed meanings are not automatically compatible. Neither binding alone
-guarantees lower end-to-end latency: this demo also includes ADK execution, task
+guarantees lower end-to-end latency: this demo also includes workflow execution, task
 storage and polling.
 
 Sample Agent Cards now advertise these application media types rather than
@@ -203,6 +245,7 @@ Edit `configs\offline.yaml` or `configs\azure.yaml`:
 
 | Settings | Purpose / accepted bounds |
 |---|---|
+| `orchestration.runtime` | Workflow scheduler: `go` (default), `adk`, or `maf`; independent of classifier |
 | `server.listen`, `tls_cert`, `tls_key` | Listener and optional certificate/key; TLS required outside explicit numeric-loopback development |
 | `server.timeout` | Whole REST workflow, 1s..1m; default 15s |
 | `server.max_body` | JSON request bytes, 128..65,536; default 16,384; leaves room for A2A framing/escaping under the 1 MiB transport bound |
@@ -219,7 +262,7 @@ Edit `configs\offline.yaml` or `configs\azure.yaml`:
 | `agents[].poll_interval`, `max_polls` | 1ms..1s, 1..100 polls |
 | `agents[].bearer_env` | Optional name of a set environment variable containing an outbound bearer token; TLS required for card and all destinations |
 
-Scalar env keys include `LAB_DEVELOPMENT`, `LAB_SERVER_LISTEN`,
+Scalar env keys include `LAB_ORCHESTRATION_RUNTIME`, `LAB_DEVELOPMENT`, `LAB_SERVER_LISTEN`,
 `LAB_SERVER_TIMEOUT`, `LAB_SERVER_MAX_BODY`, `LAB_SERVER_MAX_IN_FLIGHT`,
 `LAB_SERVER_TLS_CERT`, `LAB_SERVER_TLS_KEY`, and `LAB_ROUTING_BACKEND`,
 `LAB_ROUTING_PROMPT_FILE`, `LAB_ROUTING_FALLBACK`, `LAB_ROUTING_THRESHOLD`,
@@ -329,6 +372,7 @@ go build ./cmd/...
 gofmt -l cmd internal
 .\scripts\demo.ps1 -Smoke
 go test .\internal\routing -run TestOfflineFixtureEvaluation -v -count=1
+go test .\internal\workflow -run '^$' -bench '^BenchmarkRuntimes$' -benchmem -count=5
 go test .\internal\orchestrator -run '^$' -bench BenchmarkBothTransports -benchtime=10x
 ```
 
@@ -337,15 +381,26 @@ tests, builds, and the offline four-process smoke. To additionally run the race
 detector, use `go test -race ./... -count=1` with cgo and a compatible C compiler.
 
 Tests use actual local gRPC/JSON-RPC servers for preference, JSON-only
-selection and ambiguous-failure non-replay; they exercise the REST -> ADK ->
-decision -> A2A -> ADK path, fallback policy, classifier contracts, task
+selection and ambiguous-failure non-replay; they exercise REST -> each selected
+runtime -> decision -> A2A -> ADK specialist, fallback policy, classifier contracts, task
 lifecycle, deadlines, cancellation, input validation and configuration.
+Shared conformance tests assert classification/dispatch counts, failure identity,
+fallback behavior, per-request state isolation, and offline Azure classification
+across Go, ADK, and MAF. Runtime identity is logged separately; REST routing
+metadata continues to describe the classifier.
 The small labeled fixture measures mock routing accuracy, non-fallback coverage
-and elapsed time; it does not demonstrate real model accuracy. The benchmark
-runs identical curated work on both bindings; timings are host-specific and
+and elapsed time; it does not demonstrate real model accuracy.
+`BenchmarkRuntimes` compares `go`, `adk`, and `maf` with the same keyword
+classifier, policy, request, and in-memory echo dispatcher. It reports time and
+allocations per operation, including per-request SDK setup and cleanup, with
+phase logging disabled. It excludes configuration loading, REST, network/A2A
+transport, specialist execution, and paid inference, so it measures local
+workflow overhead rather than end-to-end latency.
+`BenchmarkBothTransports` runs identical curated work on both bindings; timings are host-specific and
 include polling/scheduling effects. No gRPC speedup is promised.
 
-GitHub Actions runs golangci-lint, Windows/native and Linux shell smoke, plus
+GitHub Actions runs golangci-lint, Windows/native and Linux shell smoke for all
+three runtimes, plus
 Linux tests with `-race`.
 Local `go test -race ./...` requires cgo and a compatible C compiler; stock
 Windows installations may lack them. A skipped local race check is not a pass.
@@ -355,7 +410,7 @@ See [baseline](docs/baseline.md) for pinned framework evidence.
 
 This is **not Internet-ready**: no inbound API authentication, durable execution,
 task recovery, UI, automatic cloud deployment or public-service hardening.
-REST requests have independent ephemeral ADK sessions. A2A demo task records are
+REST requests have independent workflow state (ephemeral sessions for ADK). A2A demo task records are
 in-memory for polling and disappear at process restart; the SDK's demo task
 store has no retention eviction, so restart long-running demos rather than use
 them as an unbounded production service. No cross-request conversation history
