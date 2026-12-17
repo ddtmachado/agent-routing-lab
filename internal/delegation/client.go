@@ -20,6 +20,7 @@ import (
 	"github.com/a2aproject/a2a-go/v2/a2aclient"
 	a2agrpc "github.com/a2aproject/a2a-go/v2/a2agrpc/v1"
 	"github.com/ddtmachado/agent-routing-lab/internal/config"
+	"github.com/ddtmachado/agent-routing-lab/internal/contract"
 	"github.com/ddtmachado/agent-routing-lab/internal/requestlog"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
@@ -140,7 +141,12 @@ func (r *Registry) add(ctx context.Context, ac config.Agent, dev bool) error {
 		return err
 	}
 
-	options := []a2aclient.FactoryOption{a2aclient.WithDefaultsDisabled(), a2aclient.WithConfig(a2aclient.Config{AcceptedOutputModes: []string{"text/plain"}})}
+	media, err := contract.MediaType(iface.ProtocolBinding)
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrUnsupportedBinding, err)
+	}
+
+	options := []a2aclient.FactoryOption{a2aclient.WithDefaultsDisabled(), a2aclient.WithConfig(a2aclient.Config{AcceptedOutputModes: []string{media}})}
 
 	chosen := *iface
 	if chosen.ProtocolBinding == a2a.TransportProtocolGRPC {
@@ -175,7 +181,7 @@ func (r *Registry) add(ctx context.Context, ac config.Agent, dev bool) error {
 
 // Select prefers advertised compatible gRPC, never a failed execution fallback.
 func Select(card *a2a.AgentCard, ac config.Agent, dev bool) (*a2a.AgentInterface, error) {
-	if card.Name == "" || len(card.SupportedInterfaces) == 0 || len(card.SupportedInterfaces) > 8 || !slices.Contains(card.DefaultInputModes, "text/plain") || !slices.Contains(card.DefaultOutputModes, "text/plain") {
+	if card.Name == "" || len(card.SupportedInterfaces) == 0 || len(card.SupportedInterfaces) > 8 || !contractModes(card.DefaultInputModes) || !contractModes(card.DefaultOutputModes) {
 		return nil, ErrInvalidAgentCard
 	}
 
@@ -188,7 +194,7 @@ func Select(card *a2a.AgentCard, ac config.Agent, dev bool) (*a2a.AgentInterface
 			return nil, ErrUnsupportedAgentAuth
 		}
 
-		if (len(s.InputModes) > 0 && !slices.Contains(s.InputModes, "text/plain")) || (len(s.OutputModes) > 0 && !slices.Contains(s.OutputModes, "text/plain")) {
+		if (len(s.InputModes) > 0 && !contractModes(s.InputModes)) || (len(s.OutputModes) > 0 && !contractModes(s.OutputModes)) {
 			return nil, ErrInvalidAgentCard
 		}
 	}
@@ -214,6 +220,23 @@ func Select(card *a2a.AgentCard, ac config.Agent, dev bool) (*a2a.AgentInterface
 			continue
 		}
 
+		media, err := contract.MediaType(i.ProtocolBinding)
+		if err != nil || !slices.Contains(card.DefaultInputModes, media) || !slices.Contains(card.DefaultOutputModes, media) {
+			continue
+		}
+
+		supported := true
+
+		for _, skill := range card.Skills {
+			if (len(skill.InputModes) > 0 && !slices.Contains(skill.InputModes, media)) || (len(skill.OutputModes) > 0 && !slices.Contains(skill.OutputModes, media)) {
+				supported = false
+			}
+		}
+
+		if !supported {
+			continue
+		}
+
 		u, _ := url.Parse(i.URL)
 		if i.ProtocolBinding == a2a.TransportProtocolGRPC && (u.Scheme == "grpc" || u.Scheme == "grpcs") {
 			selected = i
@@ -230,6 +253,10 @@ func Select(card *a2a.AgentCard, ac config.Agent, dev bool) (*a2a.AgentInterface
 	}
 
 	return selected, nil
+}
+
+func contractModes(modes []string) bool {
+	return slices.Contains(modes, contract.JSONMediaType) || slices.Contains(modes, contract.ProtobufMediaType)
 }
 
 func authSupported(reqs a2a.SecurityRequirementsOptions, schemes a2a.NamedSecuritySchemes, hasToken bool) bool {
@@ -256,21 +283,33 @@ func authSupported(reqs a2a.SecurityRequirementsOptions, schemes a2a.NamedSecuri
 }
 
 // Invoke sends once; subsequent calls can only poll or best-effort cancel that task.
-func (r *Remote) Invoke(ctx context.Context, text string) (string, error) {
+func (r *Remote) Invoke(ctx context.Context, request contract.Request) (contract.Response, error) {
 	ctx, cancel := context.WithTimeout(ctx, r.Config.Timeout)
 	defer cancel()
 
 	if err := ctx.Err(); err != nil {
-		return "", err
+		return contract.Response{}, err
 	}
 
-	res, err := r.Client.SendMessage(ctx, &a2a.SendMessageRequest{Message: a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart(text)), Config: &a2a.SendMessageConfig{AcceptedOutputModes: []string{"text/plain"}, ReturnImmediately: true}})
+	binding := a2a.TransportProtocol(r.Transport)
+
+	part, err := contract.EncodeRequest(request, binding)
+	if err != nil || request.AgentID != r.Config.ID {
+		return contract.Response{}, ErrAgentContract
+	}
+
+	media, err := contract.MediaType(binding)
+	if err != nil {
+		return contract.Response{}, ErrAgentContract
+	}
+
+	res, err := r.Client.SendMessage(ctx, &a2a.SendMessageRequest{Message: a2a.NewMessage(a2a.MessageRoleUser, part), Config: &a2a.SendMessageConfig{AcceptedOutputModes: []string{media}, ReturnImmediately: true}})
 	if err != nil {
 		if ctx.Err() != nil {
-			return "", ctx.Err()
+			return contract.Response{}, ctx.Err()
 		}
 
-		return "", fmt.Errorf("%w: %w", ErrAgentExecution, err)
+		return contract.Response{}, fmt.Errorf("%w: %w", ErrAgentExecution, err)
 	}
 
 	if err := ctx.Err(); err != nil {
@@ -278,51 +317,53 @@ func (r *Remote) Invoke(ctx context.Context, text string) (string, error) {
 			r.cancel(ctx, task.ID)
 		}
 
-		return "", err
+		return contract.Response{}, err
 	}
 
 	if m, ok := res.(*a2a.Message); ok {
-		return messageText(m)
+		parts, err := messageParts(m)
+		return decodeResponse(parts, request, binding, err)
 	}
 
 	task, ok := res.(*a2a.Task)
 	if !ok || task == nil || task.ID == "" {
-		return "", ErrAgentContract
+		return contract.Response{}, ErrAgentContract
 	}
 
 	id := task.ID
 	for polls := 0; ; polls++ {
 		if task == nil || task.ID != id {
-			return "", ErrAgentContract
+			return contract.Response{}, ErrAgentContract
 		}
 
 		switch task.Status.State {
 		case a2a.TaskStateCompleted:
-			return taskText(task)
+			parts, err := taskParts(task)
+			return decodeResponse(parts, request, binding, err)
 		case a2a.TaskStateFailed:
-			return "", ErrAgentFailed
+			return contract.Response{}, ErrAgentFailed
 		case a2a.TaskStateCanceled:
-			return "", ErrAgentCanceled
+			return contract.Response{}, ErrAgentCanceled
 		case a2a.TaskStateRejected:
-			return "", ErrAgentRejected
+			return contract.Response{}, ErrAgentRejected
 		case a2a.TaskStateInputRequired:
-			return "", ErrAgentInputRequired
+			return contract.Response{}, ErrAgentInputRequired
 		case a2a.TaskStateAuthRequired:
-			return "", ErrAgentAuthRequired
+			return contract.Response{}, ErrAgentAuthRequired
 		case a2a.TaskStateSubmitted, a2a.TaskStateWorking:
 		default:
-			return "", ErrAgentContract
+			return contract.Response{}, ErrAgentContract
 		}
 
 		if polls >= r.Config.MaxPolls {
 			r.cancel(ctx, id)
-			return "", ErrTaskIncomplete
+			return contract.Response{}, ErrTaskIncomplete
 		}
 
 		select {
 		case <-ctx.Done():
 			r.cancel(ctx, id)
-			return "", ctx.Err()
+			return contract.Response{}, ctx.Err()
 		case <-time.After(r.Config.PollInterval):
 		}
 
@@ -331,10 +372,10 @@ func (r *Remote) Invoke(ctx context.Context, text string) (string, error) {
 			r.cancel(ctx, id)
 
 			if ctx.Err() != nil {
-				return "", ctx.Err()
+				return contract.Response{}, ctx.Err()
 			}
 
-			return "", fmt.Errorf("%w: %w", ErrAgentExecution, err)
+			return contract.Response{}, fmt.Errorf("%w: %w", ErrAgentExecution, err)
 		}
 	}
 }
@@ -348,51 +389,42 @@ func (r *Remote) cancel(parent context.Context, id a2a.TaskID) {
 	requestlog.From(parent).Info().Bool("acknowledged", err == nil).Msg("remote cancellation attempted")
 }
 
-func messageText(m *a2a.Message) (string, error) {
-	if m == nil || m.Role != a2a.MessageRoleAgent {
-		return "", ErrUnsupportedOutput
+func decodeResponse(parts a2a.ContentParts, request contract.Request, binding a2a.TransportProtocol, err error) (contract.Response, error) {
+	if err != nil {
+		return contract.Response{}, err
 	}
 
-	return partsText(m.Parts)
+	response, err := contract.DecodeResponse(parts, request, binding)
+	if err != nil {
+		return contract.Response{}, fmt.Errorf("%w: %w", ErrAgentContract, err)
+	}
+
+	return response, nil
 }
-func taskText(t *a2a.Task) (string, error) {
+
+func messageParts(m *a2a.Message) (a2a.ContentParts, error) {
+	if m == nil || m.Role != a2a.MessageRoleAgent {
+		return nil, ErrUnsupportedOutput
+	}
+
+	return m.Parts, nil
+}
+func taskParts(t *a2a.Task) (a2a.ContentParts, error) {
 	var parts a2a.ContentParts
 
 	for _, a := range t.Artifacts {
 		if a == nil {
-			return "", ErrUnsupportedOutput
+			return nil, ErrUnsupportedOutput
 		}
 
 		parts = append(parts, a.Parts...)
 	}
 
 	if len(parts) == 0 && t.Status.Message != nil {
-		return messageText(t.Status.Message)
+		return messageParts(t.Status.Message)
 	}
 
-	return partsText(parts)
-}
-func partsText(parts a2a.ContentParts) (string, error) {
-	var b strings.Builder
-
-	for _, p := range parts {
-		if p == nil {
-			return "", ErrUnsupportedOutput
-		}
-
-		text, ok := p.Content.(a2a.Text)
-		if !ok || (p.MediaType != "" && p.MediaType != "text/plain") || b.Len()+len(text) > maxResponse {
-			return "", ErrUnsupportedOutput
-		}
-
-		b.WriteString(string(text))
-	}
-
-	if strings.TrimSpace(b.String()) == "" {
-		return "", ErrUnsupportedOutput
-	}
-
-	return b.String(), nil
+	return parts, nil
 }
 
 // Close releases all connections on startup failure or shutdown.

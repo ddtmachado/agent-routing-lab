@@ -20,6 +20,7 @@ import (
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	a2agrpc "github.com/a2aproject/a2a-go/v2/a2agrpc/v1"
 	"github.com/ddtmachado/agent-routing-lab/internal/config"
+	"github.com/ddtmachado/agent-routing-lab/internal/contract"
 	"github.com/ddtmachado/agent-routing-lab/internal/delegation"
 	"github.com/ddtmachado/agent-routing-lab/internal/demo"
 	"github.com/ddtmachado/agent-routing-lab/internal/orchestrator"
@@ -140,7 +141,7 @@ func TestGRPCDeadlinePropagatesWithoutReplay(t *testing.T) {
 	f := setup(t)
 
 	remote := f.registry.Agents["go"]
-	if _, err := remote.Invoke(context.Background(), "warm connection"); err != nil {
+	if _, err := remote.Invoke(context.Background(), contract.Request{RequestID: "warm", AgentID: "go", Message: "warm connection"}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -148,7 +149,7 @@ func TestGRPCDeadlinePropagatesWithoutReplay(t *testing.T) {
 
 	remote.Config.Timeout = 30 * time.Millisecond
 
-	_, err := remote.Invoke(context.Background(), "canceled request")
+	_, err := remote.Invoke(context.Background(), contract.Request{RequestID: "canceled", AgentID: "go", Message: "canceled request"})
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("error=%v", err)
 	}
@@ -327,14 +328,24 @@ type countingClient struct {
 	fail  bool
 }
 
-func (c *countingClient) SendMessage(context.Context, *a2a.SendMessageRequest) (a2a.SendMessageResult, error) { //nolint:ireturn // Implements the official A2A method signature.
+func (c *countingClient) SendMessage(_ context.Context, input *a2a.SendMessageRequest) (a2a.SendMessageResult, error) { //nolint:ireturn // Implements the official A2A method signature.
 	c.calls.Add(1)
 
 	if c.fail {
 		return nil, errors.New("upstream failure")
 	}
 
-	return a2a.NewMessage(a2a.MessageRoleAgent, a2a.NewTextPart("fallback")), nil
+	request, binding, err := contract.DecodeRequest(input.Message.Parts, "general")
+	if err != nil {
+		return nil, err
+	}
+
+	part, err := contract.EncodeResponse(contract.Response{RequestID: request.RequestID, AgentID: request.AgentID, Message: "fallback"}, binding)
+	if err != nil {
+		return nil, err
+	}
+
+	return a2a.NewMessage(a2a.MessageRoleAgent, part), nil
 }
 func (c *countingClient) GetTask(context.Context, *a2a.GetTaskRequest) (*a2a.Task, error) {
 	return nil, errors.New("unexpected poll")
@@ -490,7 +501,7 @@ func BenchmarkBothTransports(b *testing.B) {
 			b.ResetTimer()
 
 			for i := 0; i < b.N; i++ {
-				if _, err := reg.Agents["go"].Invoke(context.Background(), "identical Go work"); err != nil {
+				if _, err := reg.Agents["go"].Invoke(context.Background(), contract.Request{RequestID: "benchmark", AgentID: "go", Message: "identical Go work"}); err != nil {
 					b.Fatal(err)
 				}
 			}

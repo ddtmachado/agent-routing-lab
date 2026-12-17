@@ -114,15 +114,83 @@ upstream bodies, prompts, credentials, or hidden reasoning.
 
 Failed, canceled, rejected, input-required and auth-required tasks have distinct
 `agent_*` codes. They are **not successful answers**. Direct final agent messages,
-completed task text artifacts, or a completed task's final status message are
-accepted. Text parts are concatenated in protocol order without invented
-separators. Non-text/empty output is rejected; history is not mistaken for a
-final answer. No streaming or conversation continuation is exposed.
+completed task artifacts, or a completed task's final status message are
+accepted when they contain one valid application response object (see below).
+Missing, empty, malformed or incorrectly correlated output is rejected; history
+is not mistaken for a final answer. No streaming or conversation continuation is
+exposed.
 
 Only a valid out-of-scope decision or a top probability below the threshold
 dispatches to the configured general fallback, once. Unknown labels, malformed
 scores, classifier auth/timeouts, and specialist failures are errors, never
 fallback triggers. Fallback failure is an error, not recursive rerouting.
+
+## Orchestrator-to-agent application contract
+
+The public REST input above stays unchanged. After routing, the orchestrator
+creates a **request with exactly two correlation fields plus the message**:
+
+```json
+{"request_id":"generated-rest-request-id","agent_id":"go","message":"Go error handling"}
+```
+
+The agent returns a **response object with the same three fields**:
+
+```json
+{"request_id":"generated-rest-request-id","agent_id":"go","message":"Curated Go help: ..."}
+```
+
+`request_id` is the same ID returned by REST and its `X-Request-ID` header;
+`agent_id` is the selected agent, including `general` when fallback applies.
+Both fields must be nonblank UTF-8 strings of at most 128 bytes. The message
+must be nonblank UTF-8, and the encoded application payload is bounded to 1 MiB
+(the complete transport response has its own 1 MiB bound). The agent checks its
+destination ID before running ADK. The orchestrator validates both echoed IDs
+and the selected representation before accepting an answer. Missing fields,
+wrong JSON types, malformed Protobuf and mismatched responses are errors, never
+reasons to resend on another transport.
+
+**A2A still owns the envelope, RPC methods and task lifecycle.** We do not copy
+its protocol types or add an unrelated RPC service:
+
+| | gRPC | HTTP/JSON-RPC |
+|---|---|---|
+| Application definition | `internal\contract\contract.proto`, versioned `lab.contract.v1` package | `Request` / `Response` Go structs with `json` tags in `internal\contract` |
+| Shared resources | Generated `internal\contract\contractpb` messages, used by both client and agent through the shared codec | The same tagged Go objects and runtime validation on both sides |
+| Actual A2A payload | One raw-byte part, `application/x-protobuf`; binary `proto.Marshal` / `proto.Unmarshal`, **not JSON inside gRPC** | One structured-data part, `application/json`, nested in the official JSON-RPC request / task artifact |
+| Benefits | Generated typed accessors and numbered wire fields; binary payload avoids JSON field names and escaping | Readable payloads, ordinary HTTP tooling, no application code-generation step |
+| Costs | Compiler/plugin and regeneration required; binary payload needs schema-aware inspection; HTTP/2-capable infrastructure | Field names and escaping add wire overhead; JSON tags are not a schema shared with other languages; shape/type errors are detected at runtime |
+| Evolution | Add fields with new numbers; never reuse deleted numbers or change existing wire types; regenerate consumers | Keep existing tag names and types stable; additive unknown fields are ignored by these decoders |
+
+Generated types do **not** make a proto3 field required: both transports still
+need application validation. Binary wire compatibility, JSON compatibility,
+generated Go source compatibility and semantic compatibility are separate
+concerns. Unknown additive fields are accepted, but missing existing fields
+and changed meanings are not automatically compatible. Neither binding alone
+guarantees lower end-to-end latency: this demo also includes ADK execution, task
+storage and polling.
+
+Sample Agent Cards now advertise these application media types rather than
+`text/plain`; a text-only external agent is not compatible with this contract.
+The ADK converters unwrap the input message into text and wrap the curated
+answer back into the response contract. Discovery, deadline propagation,
+bounded polling and the no-replay policy are unchanged.
+
+Generated Go is checked in, so normal builds need no Protobuf tools. To
+regenerate from the repository root in PowerShell, install
+[protoc 33.2](https://github.com/protocolbuffers/protobuf/releases/tag/v33.2)
+(which reports `libprotoc 33.2`) on PATH, then use the pinned Go plugin:
+
+```powershell
+go install google.golang.org/protobuf/cmd/protoc-gen-go@v1.36.12
+$env:PATH = "$(go env GOPATH)\bin;$env:PATH"
+protoc --go_out=. --go_opt=module=github.com/ddtmachado/agent-routing-lab `
+  .\internal\contract\contract.proto
+```
+
+The generated header records the compiler as `v6.33.2`. Client/server service
+stubs remain supplied by the official A2A SDK; this proto deliberately defines
+only the lab's application messages.
 
 ## Configuration and trust
 
@@ -161,7 +229,7 @@ missing fallback, unsafe endpoints and invalid numeric bounds fail startup.
 The mock's fixed keyword vocabulary is for the demo `go` and `architecture`
 roles, not arbitrary renamed role classification.
 
-Cards must advertise text capability and A2A 1.0; required unknown extensions
+Cards must advertise compatible application media types and A2A 1.0; required unknown extensions
 are rejected. Every advertised target is checked against the exact allowlist,
 including interfaces not chosen. Redirects are disabled for discovery and
 execution. gRPC URLs in configuration/cards use `grpc://host:port` or

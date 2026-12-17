@@ -23,3 +23,11 @@ The custom ADK router invokes the typed decision adapter then the official
 A2A client directly rather than using a generative router or remoteagent's
 streaming conversion. This preserves explicit task-state and error handling
 and lets REST return routing metadata without parsing model-generated prose.
+
+The compatibility spike now also exercises the lab application contract on both
+bindings: `request_id`, `agent_id` and `message` in each direction. The shared
+`internal/contract` codec uses generated `contractpb` messages as binary A2A raw
+parts for gRPC and tagged JSON objects as A2A data parts for JSON-RPC. ADK's
+supported part converters adapt those payloads to and from agent text; A2A
+envelopes and services remain the official SDK's types. Invalid input is rejected
+before agent execution, and the caller checks response correlation.
